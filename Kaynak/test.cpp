@@ -1,0 +1,455 @@
+// Test harness. Only the explicitly supplied fixture folder is read.
+#include "main.cpp"
+#include <cstdio>
+#include <cassert>
+
+bool waitFor(Panel& panel,int count,DWORD timeout=4500) {
+    ULONGLONG end=GetTickCount64()+timeout;
+    while(GetTickCount64()<end) {
+        MSG msg{};
+        while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        if(!panel.busy && panel.count()==count) return true;
+        MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
+    }
+    return false;
+}
+void render(Panel& p,const wchar_t *file) {
+    HDC dc=CreateCompatibleDC(nullptr);
+    BITMAPINFO info{};
+    auto &b=info.bmiHeader;
+    b.biSize=sizeof b;b.biWidth=p.width;b.biHeight=-p.height;b.biPlanes=1;b.biBitCount=32;
+    void *data=nullptr;
+    HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
+    auto old=SelectObject(dc,bitmap);
+    SendMessageW(p.h,WM_PRINTCLIENT,(WPARAM)dc,PRF_CLIENT);
+    GdiFlush();
+    if(file) {
+        FILE *out=nullptr; _wfopen_s(&out,file,L"wb"); assert(out);
+        BITMAPFILEHEADER header{};header.bfType=0x4D42;
+        header.bfOffBits=sizeof header+sizeof b;
+        header.bfSize=header.bfOffBits+4*p.width*p.height;
+        fwrite(&header,sizeof header,1,out);fwrite(&b,sizeof b,1,out);
+        fwrite(data,4,p.width*p.height,out);fclose(out);
+    }
+    SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+}
+int wmain(int argc,wchar_t** argv) {
+    if(argc!=2) {puts("Usage: test.exe <new test directory>"); return 1;}
+    const wstring folder=argv[1];
+    if(!CreateDirectoryW(folder.c_str(),nullptr)) {puts("Test requires a NEW directory.");return 2;}
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    OleInitialize(nullptr);
+    INITCOMMONCONTROLSEX cc{sizeof cc,ICC_STANDARD_CLASSES};InitCommonControlsEx(&cc);
+    auto instance=GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};wc.lpfnWndProc=Panel::proc;wc.hInstance=instance;wc.lpszClassName=ClassName;
+    assert(RegisterClassW(&wc));
+    {
+        SnapAxis beside{708,1108,true,true,324,12};
+        beside.align(20,700,16,false);
+        assert(beside.offset==8);
+        beside.align(712,1200,16,false);
+        assert(beside.offset==4);
+        LONG left=708,right=1108;
+        beside.apply(left,right);
+        assert(left==712 && right==1112);
+        SnapAxis center{-1163,-763,true,true,324,12};
+        center.align(-1920,0,16,true);
+        assert(center.offset==3);
+        SnapAxis resize{100,503,false,true,324,12};
+        resize.align(98,500,16,false);
+        assert(resize.offset==-3);
+        SnapAxis minimum{100,425,true,false,324,12};
+        minimum.align(110,800,16,false);
+        assert(minimum.offset==0);
+        SnapAxis freeMove{44,444,true,true,324,12};
+        freeMove.align(0,1920,16,true);
+        assert(freeMove.offset==0);
+        SnapAxis pair{741,1141,true,true,324,12};
+        assert(pair.space({{16,700}},{0,1920},16,32) && pair.offset==-25);
+        SnapAxis middle{472,872,true,true,324,12};
+        assert(middle.space({{20,420},{900,1300}},{0,1920},16,32));
+        assert(middle.start+middle.offset-420==900-middle.end-middle.offset);
+        SnapAxis extend{916,1316,true,true,324,12};
+        assert(extend.space({{20,420},{460,860}},{0,1920},16,32));
+        assert(extend.start+extend.offset-860==40);
+        SnapAxis reverse{-1480,-1080,true,true,324,12};
+        assert(reverse.space({{-1060,-660},{-630,-230}},{-1920,0},16,32));
+        assert(-1060-reverse.end-reverse.offset==30);
+        assert(!freeMove.space({{1040,1500}},{0,1920},16,32));
+        puts("PASS: paired widgets, equal gaps, spacing repeated in both directions");
+        puts("PASS: snap distance, nearest edge, spacing, center, resize limits");
+    }
+    vector<wstring> dirs{L"Fotoğraflar",L"Projeler",L"Tasarım"};
+    vector<wstring> files{L"Hafta sonu.txt",L"Siparişler.xlsx",L"Renk kartelası.pdf",L"Çizimler.zip",
+        L"Notlar.txt",L"WinFolderView kullanım kılavuzu.docx",L"Sunum.pptx",L"Mavi.jpg",L"örnek.png"};
+    for(const auto& d:dirs) assert(CreateDirectoryW(join(folder,d).c_str(),nullptr));
+    for(const auto& f:files) {
+        auto file=CreateFileW(join(folder,f).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        assert(file!=INVALID_HANDLE_VALUE); CloseHandle(file);
+    }
+    {
+        auto other=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"Test",WS_POPUP,
+            0,0,320,240,nullptr,nullptr,instance,nullptr);
+        assert(other);
+        Panel p;p.path=folder;p.temporary=true;
+        auto h=CreateWindowExW(WS_EX_TOOLWINDOW,ClassName,AppName,WS_POPUP|WS_THICKFRAME,0,0,
+            464,373,nullptr,nullptr,instance,&p);
+        assert(h);
+        p.position();assert(p.mode==Desktop && !p.compact);
+        // Try raising the panel, then compare the two hidden test windows in Z order.
+        SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+        HWND prev=GetWindow(h,GW_HWNDPREV);
+        while(prev && prev!=other) prev=GetWindow(prev,GW_HWNDPREV);
+        assert(prev==other);
+        // Win+D can put the desktop above the bottom of the window stack.
+        // Keep the widget between a regular window and that desktop on focus.
+        HWND shell=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"Desktop",WS_POPUP,
+            0,0,320,240,nullptr,nullptr,instance,nullptr);
+        assert(shell);
+        SetWindowPos(shell,h,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+        SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+        HWND below=GetWindow(h,GW_HWNDNEXT);
+        while(below && below!=shell) below=GetWindow(below,GW_HWNDNEXT);
+        assert(below==shell);
+        DestroyWindow(shell);DestroyWindow(other);
+        puts("PASS: desktop Z order");
+        assert(waitFor(p,12));assert(!p.model.error && p.model.watching);
+        assert(p.model.files[0].name==dirs[0]);
+        printf("client %dx%d at %d dpi\n",p.width,p.height,p.dpi);
+        render(p,nullptr);waitFor(p,-1,1200);
+        // Show a neutral path in the preview instead of a personal profile name.
+        p.path=L"C:\\Belgeler\\Çalışmalar";
+        for(int i=0;i<ThemeCount;++i) {
+            p.execute(ThemeMenu+i);
+            assert(p.theme==i);
+            render(p,nullptr);
+        }
+        p.execute(ThemeMenu+Mica);
+        assert(p.transparency==ThemeDefault);
+        p.execute(BlurOff);
+        assert(p.transparency==70 && !p.blur);
+        for(int i=0;i<ThemeCount;++i) {
+            p.execute(ThemeMenu+i);
+            for(int percent:{0,50,100}) {
+                p.execute(TransparencyMenu+percent/10);
+                assert(p.transparency==percent && !p.blur);
+                vector<DWORD> pixels(size_t(p.width)*p.height);
+                p.surface.background(pixels.data(),p.width,p.height,p.dpi);
+                double sum=0;
+                for(DWORD pixel:pixels) sum+=pixel>>24;
+                double average=sum/pixels.size();
+                if(percent==0) assert(average==255);
+                if(percent==50) assert(average>120 && average<165);
+                if(percent==100) assert(average<75);
+            }
+        }
+        p.execute(TransparencyMenu+10);
+        {
+            vector<DWORD> pixels(size_t(p.width)*p.height);
+            p.surface.background(pixels.data(),p.width,p.height,p.dpi);
+            HDC screen=GetDC(nullptr),dc=CreateCompatibleDC(screen);
+            HBITMAP bitmap=CreateCompatibleBitmap(screen,p.width,p.height);
+            auto old=SelectObject(dc,bitmap);
+            // Put the sample in the middle, away from the theme's rim.
+            RECT area{100,150,300,200};
+            assert(p.surface.text(dc,p.bold,L"Test",area,RGB(255,255,255),DT_LEFT|DT_VCENTER|DT_SINGLELINE));
+            SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(nullptr,screen);
+            p.surface.composite(pixels.data(),true);
+            int solid=0,soft=0;
+            for(int y=area.top;y<area.bottom;++y) for(int x=area.left;x<area.right;++x) {
+                DWORD pixel=pixels[size_t(y)*p.width+x],alpha=pixel>>24;
+                assert((pixel&255)<=alpha && ((pixel>>8)&255)<=alpha && ((pixel>>16)&255)<=alpha);
+                if(alpha==255 && (pixel&255)>240) ++solid;
+                if(alpha>60 && alpha<230) ++soft;
+            }
+            assert(solid>10 && soft>50);
+        }
+        p.execute(ThemeLook);
+        assert(p.transparency==ThemeDefault && p.blur);
+        p.execute(ThemeMenu+Mica);
+        render(p,L"bin\\grid.bmp");
+        p.execute(SizeMenu+LastSize);
+        assert(p.iconSize()==96 && p.row()==p.u(156));
+        RECT largeIcon=p.box(0);
+        assert(p.hit({largeIcon.left+1,largeIcon.top+1})==0);
+        render(p,nullptr);
+        p.execute(SizeMenu+2);
+        p.path=folder;
+        const auto extra=join(folder,L"Yeni Klasör"),renamed=join(folder,L"Başka");
+        assert(CreateDirectoryW(extra.c_str(),nullptr));assert(waitFor(p,13));
+        assert(MoveFileW(extra.c_str(),renamed.c_str()));waitFor(p,-1,500);
+        assert(p.model.files.front().name==L"Başka");
+        assert(RemoveDirectoryW(renamed.c_str()));assert(waitFor(p,12));
+        SendMessageW(h,WM_KEYDOWN,VK_HOME,0);SendMessageW(h,WM_KEYDOWN,VK_RETURN,0);
+        assert(waitFor(p,0));assert(p.path==join(folder,dirs[0]));
+        SendMessageW(h,WM_KEYDOWN,VK_BACK,0);assert(waitFor(p,12));assert(p.path==folder);
+        p.execute(List);SendMessageW(h,WM_KEYDOWN,VK_END,0);
+        assert(p.sel==11);assert(p.scroll==p.limit());
+        render(p,L"bin\\list.bmp");
+        p.execute(Grid);p.navigate(extra);
+        assert(waitFor(p,0));assert(p.model.error!=0);
+        p.execute(Back);assert(waitFor(p,12));
+        DestroyWindow(h);
+    }
+    {
+        Board board;
+        board.hidden=board.temporary=true;
+        board.ini=join(folder,L"test.ini");
+        auto ini=CreateFileW(board.ini.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        assert(ini!=INVALID_HANDLE_VALUE);
+        WORD bom=0xfeff;DWORD written;
+        assert(WriteFile(ini,&bom,sizeof bom,&written,nullptr));CloseHandle(ini);
+        auto first=join(folder,dirs[0]),second=join(folder,dirs[1]);
+        assert(WritePrivateProfileStringW(L"Panel",L"Path",first.c_str(),board.ini.c_str()));
+        assert(board.create(L"",true));
+        auto& left=*board.widgets.front();
+        assert(left.path==first && waitFor(left,0));
+        MONITORINFO monitor{sizeof monitor};
+        assert(GetMonitorInfoW(MonitorFromWindow(left.h,MONITOR_DEFAULTTOPRIMARY),&monitor));
+        RECT proposed{monitor.rcWork.left+left.u(19),monitor.rcWork.top+left.u(13),0,0};
+        proposed.right=proposed.left+left.u(400);
+        proposed.bottom=proposed.top+left.u(250);
+        left.moveOrigin=proposed;
+        OffsetRect(&left.moveOrigin,left.u(60),left.u(60));
+        left.snap(proposed,0);
+        assert(proposed.left==monitor.rcWork.left+left.u(16));
+        assert(proposed.top==monitor.rcWork.top+left.u(16));
+        assert(proposed.right-proposed.left==left.u(400));
+        assert(proposed.bottom-proposed.top==left.u(250));
+        RECT vertical=proposed;
+        OffsetRect(&vertical,left.u(3),left.u(2));
+        left.moveOrigin=vertical;
+        OffsetRect(&left.moveOrigin,0,left.u(90));
+        RECT inFlight=vertical;
+        SendMessageW(left.h,WM_MOVING,0,reinterpret_cast<LPARAM>(&inFlight));
+        assert(EqualRect(&inFlight,&vertical));
+        left.snap(vertical,0);
+        assert(vertical.left==left.moveOrigin.left && vertical.top==proposed.top);
+        left.moveOrigin=vertical;
+        OffsetRect(&vertical,0,left.u(3));
+        left.snap(vertical,0);
+        assert(vertical.top==proposed.top+left.u(3));
+        left.moving=false;
+        puts("PASS: free vertical drag, drop alignment, fine positioning");
+        RECT heading=left.titleBox();
+        assert(heading.right>heading.left && left.control({heading.right-2,heading.top+2})==-1);
+        assert(left.heading()==dirs[0]);
+        auto rename=[&](const wchar_t* name,WPARAM key) {
+            left.execute(Rename);
+            HWND edit=left.titleEdit;
+            assert(edit);
+            SetWindowTextW(edit,name);
+            SendMessageW(edit,WM_KEYDOWN,key,0);
+            waitFor(left,-1,50);
+            assert(!left.titleEdit && !IsWindow(edit));
+        };
+        {
+            RECT box=left.titleBox(),origin{};
+            GetWindowRect(left.h,&origin);
+            POINT inside{box.left+left.u(5),(box.top+box.bottom)/2},outside{box.right-left.u(3),inside.y};
+            assert(left.onTitle(inside) && !left.onTitle(outside));
+            auto hitTest=[&](POINT p) {
+                return SendMessageW(left.h,WM_NCHITTEST,0,MAKELPARAM(origin.left+p.x,origin.top+p.y));
+            };
+            assert(hitTest(inside)==HTCLIENT && hitTest(outside)==HTCAPTION);
+            SendMessageW(left.h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(inside.x,inside.y));
+            assert(left.titlePress && !left.titleEdit);
+            SendMessageW(left.h,WM_LBUTTONUP,0,MAKELPARAM(inside.x,inside.y));
+            assert(!left.titlePress && left.titleEdit);
+            SendMessageW(left.titleEdit,WM_KEYDOWN,VK_ESCAPE,0);
+            waitFor(left,-1,50);
+            // Dragging the words must not start editing. Pinning avoids a modal move here.
+            left.pinned=true;
+            SendMessageW(left.h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(inside.x,inside.y));
+            SendMessageW(left.h,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(inside.x+30,inside.y));
+            SendMessageW(left.h,WM_LBUTTONUP,0,MAKELPARAM(inside.x+30,inside.y));
+            assert(!left.titlePress && !left.titleEdit);
+            left.pinned=false;
+            puts("PASS: click title to rename, drag title without renaming");
+        }
+        {
+            // Use a private registry key, never the user's real startup list.
+            const wstring key=L"Software\\WinFolderView.Test."+std::to_wstring(GetCurrentProcessId());
+            Startup::root=key;
+            assert(!Startup::enabled());
+            left.execute(Settings);
+            auto& window=*board.settings;
+            assert(window.h);
+            auto toggle=[&](int id) {SendMessageW(GetDlgItem(window.h,id),BM_CLICK,0,0);};
+            toggle(SettingsWindow::StartupBox);
+            assert(Startup::enabled() && IsDlgButtonChecked(window.h,SettingsWindow::StartupBox));
+            BYTE off[12]{3};
+            assert(!RegSetKeyValueW(HKEY_CURRENT_USER,Startup::approvedKey().c_str(),Startup::name,REG_BINARY,off,sizeof off));
+            assert(!Startup::enabled());
+            assert(Startup::set(true) && Startup::enabled());
+            assert(Startup::set(false) && !Startup::enabled() && Startup::set(false));
+            // The entry of the old program name moves over, unless it was turned off.
+            for(bool disabled:{false,true}) {
+                assert(!RegSetKeyValueW(HKEY_CURRENT_USER,Startup::runKey().c_str(),Startup::previousName,REG_SZ,L"x",4));
+                if(disabled) assert(!RegSetKeyValueW(HKEY_CURRENT_USER,Startup::approvedKey().c_str(),
+                    Startup::previousName,REG_BINARY,off,sizeof off));
+                Startup::importPrevious();
+                assert(Startup::enabled()==!disabled);
+                assert(RegGetValueW(HKEY_CURRENT_USER,Startup::runKey().c_str(),Startup::previousName,
+                    RRF_RT_REG_SZ,nullptr,nullptr,nullptr)==ERROR_FILE_NOT_FOUND);
+                assert(Startup::set(false));
+            }
+            assert(!RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str()));
+            {
+                const auto copy=join(folder,L"copy.ini");
+                board.saveLayout();
+                importSettings(board.ini,copy);
+                assert(savedLanguage(copy)==L"tr" && savedLanguage(board.ini).empty());
+                assert(GetPrivateProfileIntW(L"Board",L"Count",0,copy.c_str())==1);
+                assert(WritePrivateProfileStringW(L"General",L"Language",L"fr",copy.c_str()));
+                importSettings(board.ini,copy);
+                assert(savedLanguage(copy)==L"fr");
+                assert(DeleteFileW(copy.c_str()));
+                puts("PASS: settings and startup entry carried over from the old name");
+            }
+            // Every language must have every text, and it must fit its place.
+            HDC dc=GetDC(nullptr);
+            auto measure=[&](HFONT font,const wchar_t* value) {
+                auto old=SelectObject(dc,font);
+                SIZE size{};
+                GetTextExtentPoint32W(dc,value,int(wcslen(value)),&size);
+                SelectObject(dc,old);
+                return int(size.cx);
+            };
+            bool fits=true;
+            for(int i=0;i<LanguageCount;++i) {
+                for(auto& row:translations) assert(row[i] && *row[i]);
+                SendDlgItemMessageW(window.h,SettingsWindow::LanguageBox,CB_SETCURSEL,i+1,0);
+                SendMessageW(window.h,WM_COMMAND,MAKEWPARAM(SettingsWindow::LanguageBox,CBN_SELCHANGE),0);
+                waitFor(left,-1,30);
+                assert(window.h && currentLanguage==i && savedLanguage(board.ini)==languages[i].code);
+                auto check=[&](HFONT font,Text text,int limit) {
+                    int size=measure(font,tr(text));
+                    if(size<=limit) return;
+                    printf("TOO WIDE: %ls, text %d: %d > %d\n",languages[i].code,int(text),size,limit);
+                    fits=false;
+                };
+                for(Text text:{Text::StartupOption,Text::IconsOption,Text::HoverOption,Text::SnapOption})
+                    check(window.normal,text,window.u(368));
+                check(window.normal,Text::Description,window.u(392));
+                check(window.normal,Text::OpenSettingsFolder,window.u(224));
+                check(window.normal,Text::Close,window.u(88));
+                for(Text text:{Text::StatusDesktop,Text::StatusTop,Text::StatusWindow}) check(left.miniSize,text,left.u(79));
+                for(Text text:{Text::RetryHint,Text::EmptyHint}) check(left.normal,text,left.u(MinWidth));
+                render(left,nullptr);
+            }
+            ReleaseDC(nullptr,dc);
+            assert(fits);
+            board.setLanguage(L"");
+            puts("PASS: 11 languages, switching, persistence, text widths");
+            assert(!left.freeMove());
+            toggle(SettingsWindow::SnapBox);
+            toggle(SettingsWindow::HoverBox);
+            toggle(SettingsWindow::IconsBox);
+            assert(!board.snapping && !board.hoverLists && !board.hideIcons && left.freeMove());
+            board.snapping=board.hoverLists=board.hideIcons=true;
+            board.loadGeneral();
+            assert(!board.snapping && !board.hoverLists && !board.hideIcons);
+            window.refresh();
+            toggle(SettingsWindow::SnapBox);toggle(SettingsWindow::HoverBox);toggle(SettingsWindow::IconsBox);
+            assert(board.snapping && board.hoverLists && board.hideIcons);
+            toggle(IDCANCEL);
+            assert(!window.h);
+            left.execute(Settings);
+            assert(window.h);
+            board.settings.reset();
+            puts("PASS: settings window, startup entry, general settings persistence");
+        }
+        rename(L"Vazgeçildi",VK_ESCAPE);
+        assert(left.customTitle.empty());
+        rename(dirs[0].c_str(),VK_RETURN);
+        assert(left.customTitle.empty());
+        rename(L"  \"İş\" = Şablonlar; [2026]  ",VK_RETURN);
+        assert(left.heading()==L"\"İş\" = Şablonlar; [2026]");
+        left.navigate(second);
+        assert(left.heading()==L"\"İş\" = Şablonlar; [2026]");
+        rename(L"  ",VK_RETURN);
+        assert(left.heading()==dirs[1]);
+        rename(L"\"İş\" = Şablonlar; [2026]",VK_RETURN);
+        left.navigate(first);
+        assert(waitFor(left,0));
+        assert(left.transparency==ThemeDefault && left.blur);
+        left.execute(ThemeMenu+LiquidGlass);
+        left.execute(TransparencyMenu+4);
+        left.execute(BlurOff);
+        assert(board.create(second,false,left.h));
+        auto& right=*board.widgets.back();
+        assert(right.theme==LiquidGlass && right.customTitle.empty());
+        assert(right.transparency==40 && !right.blur);
+        right.execute(TransparencyMenu+8);
+        right.execute(BlurOn);
+        assert(left.transparency==40 && !left.blur);
+        right.execute(ThemeMenu+Glassmorphism);
+        assert(left.theme==LiquidGlass);
+        assert(left.h!=right.h && waitFor(right,0));
+        auto child=join(first,L"Yeni");
+        assert(CreateDirectoryW(child.c_str(),nullptr));
+        assert(waitFor(left,1) && right.count()==0);
+        right.execute(List);
+        assert(right.compact && !left.compact);
+        right.execute(Pin);
+        RECT window{};
+        GetWindowRect(right.h,&window);
+        LPARAM header=MAKELPARAM(window.right-right.u(100),window.top+right.u(20));
+        LPARAM corner=MAKELPARAM(window.right-1,window.bottom-1);
+        assert(SendMessageW(right.h,WM_NCHITTEST,0,header)==HTCLIENT);
+        assert(SendMessageW(right.h,WM_NCHITTEST,0,corner)==HTCLIENT);
+        right.execute(SizeMenu+3);
+        assert(right.iconSize()==48 && right.row()==right.u(68));
+        right.execute(Grid);
+        assert(right.iconSize()==32);
+        SendMessageW(right.h,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WHEEL_DELTA),0);
+        assert(right.iconSize()==48 && right.row()==right.u(108));
+        right.execute(List);
+        assert(!left.pinned && left.iconSize()==32);
+        RECT expected{};
+        GetWindowRect(right.h,&expected);
+        board.saveLayout();
+        assert(GetPrivateProfileIntW(L"Board",L"Count",0,board.ini.c_str())==2);
+        for(auto& widget:board.widgets) DestroyWindow(widget->h);
+        board.widgets.clear();
+        assert(board.create(L"",true) && board.create(L"",true));
+        assert(board.widgets[0]->customTitle==L"\"İş\" = Şablonlar; [2026]");
+        assert(board.widgets[1]->heading()==dirs[1]);
+        puts("PASS: custom title, cancel, reset, navigation and persistence");
+        assert(board.widgets[0]->path==first && !board.widgets[0]->compact);
+        assert(board.widgets[1]->path==second && board.widgets[1]->compact);
+        assert(board.widgets[0]->theme==LiquidGlass && board.widgets[1]->theme==Glassmorphism);
+        assert(board.widgets[0]->transparency==40 && !board.widgets[0]->blur);
+        assert(board.widgets[1]->transparency==80 && board.widgets[1]->blur);
+        puts("PASS: smooth text, transparency and blur rendering, inheritance and persistence");
+        puts("PASS: theme rendering, inheritance and independent persistence");
+        auto& restored=*board.widgets[1];
+        assert(restored.pinned && restored.iconSize()==48 && restored.gridSize==3);
+        restored.execute(Pin);
+        assert(SendMessageW(restored.h,WM_NCHITTEST,0,header)==HTCAPTION);
+        assert(SendMessageW(restored.h,WM_NCHITTEST,0,corner)==HTBOTTOMRIGHT);
+        puts("PASS: pin, unlock, per-widget grid and list icon settings, Ctrl+wheel");
+        RECT actual{};
+        GetWindowRect(board.widgets[1]->h,&actual);
+        assert(EqualRect(&expected,&actual));
+        board.widgets.front()->execute(RemoveWidget);
+        board.retired.clear();
+        assert(board.widgets.size()==1 && board.widgets.front()->path==second);
+        assert(GetPrivateProfileIntW(L"Board",L"Count",0,board.ini.c_str())==1);
+        DestroyWindow(board.widgets.front()->h);board.widgets.clear();
+        assert(board.create(L"",true) && board.widgets.front()->path==second);
+        DestroyWindow(board.widgets.front()->h);board.widgets.clear();
+        assert(RemoveDirectoryW(child.c_str()));
+        assert(DeleteFileW(board.ini.c_str()));
+        puts("PASS: legacy settings, independent widgets, live updates, layout restore, widget removal");
+    }
+    for(const auto& f:files) DeleteFileW(join(folder,f).c_str());
+    for(const auto& d:dirs) RemoveDirectoryW(join(folder,d).c_str());
+    assert(RemoveDirectoryW(folder.c_str()));
+    OleUninitialize();
+    puts("PASS: enumeration, sort, add, rename, delete, open, back, modes, scroll, error recovery");
+    return 0;
+}

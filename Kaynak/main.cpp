@@ -1,0 +1,1790 @@
+// WinFolderView — C++17 / Win32
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <commctrl.h>
+#include <commoncontrols.h>
+#include <wrl/client.h>
+#include <dwmapi.h>
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <thread>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#include <utility>
+#include <cwctype>
+#include <cstdlib>
+#include <cmath>
+#include "themes.h"
+#include "languages.h"
+#include "version.h"
+
+#pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+using std::wstring;
+using std::vector;
+constexpr UINT Updated=WM_APP+1, Tray=WM_APP+2, Icons=WM_APP+3;
+constexpr UINT AddRequest=WM_APP+4, DesktopOrderChanged=WM_APP+5;
+constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3;
+constexpr UINT OpenFlyoutItem=WM_APP+6, ShowShellMenu=WM_APP+7;
+constexpr UINT TitleEdited=WM_APP+8;
+constexpr int IconSizes[]={16,24,32,48,64,96};
+constexpr int LastSize=int(std::size(IconSizes))-1;
+constexpr int WidgetGap=16, AlignDistance=12, SpacingDistance=32, FineMove=5;
+constexpr int MinWidth=324, MinHeight=216;
+constexpr wchar_t ClassName[]=L"WinFolderView.Main.1";
+constexpr wchar_t AppName[]=L"WinFolderView";
+enum Command { Choose=101, Explorer, Refresh, Grid, List, Desktop, Floating, Top, Quit, 
+               Open, Reveal, Copy, Up, Menu, Views, Back, AddWidget, RemoveWidget,
+               Pin, Rename, Settings, SizeMenu=200, ThemeMenu=300,
+               ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn };
+struct Entry { wstring name; bool dir; };
+struct Result {
+    vector<Entry> files;
+    DWORD error=0;
+    bool watching=false;
+    unsigned generation=0;
+};
+wstring join(const wstring& root, const wstring& name) {
+    return root + (root.empty() || root.back()==L'\\' ? L"" : L"\\") + name;
+}
+wstring parent(const wstring& path) {
+    if (path.empty() || PathIsRootW(path.c_str())) return path;
+    auto pos=path.find_last_of(L'\\');
+    if(pos==wstring::npos) return path;
+    return path.substr(0, pos==2 && path[1]==L':' ? 3 : pos);
+}
+wstring title(const wstring& path) {
+    auto p=path.find_last_of(L'\\');
+    return p==wstring::npos || p+1==path.size()?path:path.substr(p+1);
+}
+wstring known(REFKNOWNFOLDERID id) {
+    PWSTR p=nullptr;
+    if(FAILED(SHGetKnownFolderPath(id,KF_FLAG_DONT_VERIFY,nullptr,&p))) return {};
+    wstring s(p); CoTaskMemFree(p); return s;
+}
+
+// The desktop list belongs to Explorer. Hide only its window, leaving the
+// user's desktop settings and files intact.
+HWND desktopIcons() {
+    HWND shell=GetShellWindow();
+    HWND desktop=shell?FindWindowExW(shell,nullptr,L"SHELLDLL_DefView",nullptr):nullptr;
+    if(desktop) return FindWindowExW(desktop,nullptr,L"SysListView32",nullptr);
+    HWND icons=nullptr;
+    EnumWindows([](HWND window,LPARAM result)->BOOL {
+        wchar_t type[32]{};
+        GetClassNameW(window,type,32);
+        if(wcscmp(type,L"Progman") && wcscmp(type,L"WorkerW")) return TRUE;
+        HWND view=FindWindowExW(window,nullptr,L"SHELLDLL_DefView",nullptr);
+        HWND list=view?FindWindowExW(view,nullptr,L"SysListView32",nullptr):nullptr;
+        if(!list) return TRUE;
+        *reinterpret_cast<HWND*>(result)=list;
+        return FALSE;
+    },reinterpret_cast<LPARAM>(&icons));
+    return icons;
+}
+
+// A separate process also restores the icon window when the panel crashes.
+HANDLE guardStopEvent(DWORD ownerPid) {
+    return CreateEventW(nullptr,TRUE,FALSE,(L"Local\\WinFolderView.GuardStop."+std::to_wstring(ownerPid)).c_str());
+}
+int guardDesktopIcons(DWORD ownerPid) {
+    HANDLE owner=OpenProcess(SYNCHRONIZE,FALSE,ownerPid);
+    if(!owner) return 1;
+    HANDLE mutex=CreateMutexW(nullptr,FALSE,L"Local\\WinFolderView.DesktopIcons");
+    if(!mutex) {CloseHandle(owner);return 1;}
+    // The owner exits, or the user turns this setting off.
+    HANDLE stop=guardStopEvent(ownerPid);
+    if(!stop) {CloseHandle(mutex);CloseHandle(owner);return 1;}
+    HANDLE handles[]={owner,mutex,stop},ends[]={owner,stop};
+    DWORD lock=WaitForMultipleObjects(3,handles,FALSE,INFINITE);
+    if(lock==WAIT_OBJECT_0+1 || lock==WAIT_ABANDONED_0+1) {
+        HWND hidden=nullptr;
+        DWORD hiddenPid=0;
+        while(WaitForMultipleObjects(2,ends,FALSE,0)==WAIT_TIMEOUT) {
+            HWND list=desktopIcons();
+            DWORD pid=0;
+            if(list) GetWindowThreadProcessId(list,&pid);
+            if(list!=hidden || pid!=hiddenPid) {
+                DWORD previousPid=0;
+                if(hidden && GetWindowThreadProcessId(hidden,&previousPid) && previousPid==hiddenPid)
+                    ShowWindowAsync(hidden,SW_SHOWNA);
+                hidden=nullptr;
+            }
+            if(list && (GetWindowLongPtrW(list,GWL_STYLE)&WS_VISIBLE)) {
+                if(ShowWindowAsync(list,SW_HIDE)) {hidden=list;hiddenPid=pid;}
+            }
+            if(WaitForMultipleObjects(2,ends,FALSE,500)!=WAIT_TIMEOUT) break;
+        }
+        DWORD pid=0;
+        if(hidden && GetWindowThreadProcessId(hidden,&pid) && pid==hiddenPid)
+            ShowWindowAsync(hidden,SW_SHOWNA);
+        ReleaseMutex(mutex);
+    }
+    CloseHandle(stop);CloseHandle(mutex);CloseHandle(owner);
+    return 0;
+}
+
+bool startDesktopGuard() {
+    wchar_t exe[32768]{};
+    DWORD size=GetModuleFileNameW(nullptr,exe,32768);
+    if(!size || size>=32768) return false;
+    wstring cmd=L"\""+wstring(exe)+L"\" --desktop-icons-guard "+std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW startup{sizeof startup};
+    PROCESS_INFORMATION process{};
+    if(!CreateProcessW(exe,cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process))
+        return false;
+    CloseHandle(process.hThread);CloseHandle(process.hProcess);
+    return true;
+}
+
+// A single pending result replaces obsolete snapshots. No polling while idle.
+class Directory {
+    HWND hwnd{};
+    HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    HANDLE stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    std::thread thread;
+    std::mutex lock;
+    wstring requested;
+    unsigned serial=0;
+    std::unique_ptr<Result> ready;
+    void run() {
+        HANDLE watch=INVALID_HANDLE_VALUE;
+        HANDLE signals[]={stop,wake,nullptr};
+        wstring path;
+        unsigned seq=0;
+        DWORD delay=INFINITE;
+        for(;;) {
+            signals[2]=watch;
+            DWORD ev=WaitForMultipleObjects(watch==INVALID_HANDLE_VALUE?2:3,signals,FALSE,delay);
+            if(ev==WAIT_OBJECT_0 || ev==WAIT_FAILED) break;
+            if(ev==WAIT_OBJECT_0+1) {
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    path=requested; seq=serial;
+                }
+                if(watch!=INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch);
+                watch=FindFirstChangeNotificationW(path.c_str(),FALSE,
+                    FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES);
+            } else if(ev==WAIT_OBJECT_0+2) {
+                if(!FindNextChangeNotification(watch)) {
+                    FindCloseChangeNotification(watch); watch=INVALID_HANDLE_VALUE;
+                } else if(delay==INFINITE) {
+                    deadline=GetTickCount64()+135; delay=135; continue;
+                } else {
+                    // Coalesce bursts and still refresh during sustained updates.
+                    ULONGLONG now=GetTickCount64();
+                    if(now<deadline) {delay=DWORD(deadline-now); continue;}
+                }
+            }
+            delay=INFINITE;
+            auto out=std::make_unique<Result>();
+            out->generation=seq; out->watching=watch!=INVALID_HANDLE_VALUE;
+            WIN32_FIND_DATAW data{};
+            HANDLE find=FindFirstFileExW(join(path,L"*").c_str(),FindExInfoBasic,&data,
+                                         FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
+            if(find==INVALID_HANDLE_VALUE) {
+                DWORD err=GetLastError();
+                if(err!=ERROR_FILE_NOT_FOUND) out->error=err;
+            } else {
+                unsigned count=0;
+                bool cancelled=false;
+                do {
+                    if((++count&255)==0) {
+                        if(WaitForSingleObject(stop,0)==WAIT_OBJECT_0) {cancelled=true;break;}
+                        std::lock_guard<std::mutex> guard(lock);
+                        if(seq!=serial) {cancelled=true;break;}
+                    }
+                    if(data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM)) continue;
+                    if(!wcscmp(data.cFileName,L".")||!wcscmp(data.cFileName,L"..")) continue;
+                    bool dir=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+                    out->files.push_back({data.cFileName,dir});
+                } while(FindNextFileW(find,&data));
+                DWORD err=GetLastError();
+                FindClose(find);
+                if(cancelled) continue;
+                if(err!=ERROR_NO_MORE_FILES) out->error=err;
+            }
+            std::sort(out->files.begin(),out->files.end(),[](const Entry& a,const Entry& b){
+                if(a.dir!=b.dir) return a.dir;
+                return StrCmpLogicalW(a.name.c_str(),b.name.c_str())<0;
+            });
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                if(seq!=serial) continue;
+                ready=std::move(out);
+            }
+            PostMessageW(hwnd,Updated,0,0);
+        }
+        if(watch!=INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch);
+    }
+    ULONGLONG deadline=0;
+public:
+    void start(HWND h) {
+        hwnd=h;thread=std::thread([this]{run();});
+    }
+    void request(const wstring& path) {
+        std::lock_guard<std::mutex> guard(lock);
+        requested=path; ++serial; ready.reset(); SetEvent(wake);
+    }
+    std::unique_ptr<Result> take() {
+        std::lock_guard<std::mutex> guard(lock);
+        return std::move(ready);
+    }
+    ~Directory() {
+        SetEvent(stop);
+        if(thread.joinable()) {CancelSynchronousIo(thread.native_handle());thread.join();}
+        CloseHandle(stop);CloseHandle(wake);
+    }
+};
+
+// Only visible items request icons. Share the system image list, never extract thumbnails.
+struct IconRequest {wstring key,path; bool folder;};
+class IconCache {
+    HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    std::mutex lock;
+    bool stopping=false;
+    std::thread thread;
+    vector<IconRequest> pending;
+    std::unordered_map<wstring,int> loaded;
+    HIMAGELIST large{},miniSize{};
+    IImageList* extraLarge=nullptr;
+    void run(HWND hwnd) {
+        HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        while(WaitForSingleObject(wake,INFINITE)==WAIT_OBJECT_0) {
+            vector<IconRequest> batch;
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                if(stopping) break;
+                batch.swap(pending);
+            }
+            int changed=0;
+            // Concurrent first requests from multiple widgets can return an
+            // empty shell image list. Initialize it once on a worker thread.
+            static std::once_flag initialized;
+            std::call_once(initialized,[] {
+                SHFILEINFOW folder{};
+                SHGetFileInfoW(L"folder",FILE_ATTRIBUTE_DIRECTORY,&folder,sizeof folder,
+                               SHGFI_SYSICONINDEX|SHGFI_USEFILEATTRIBUTES);
+            });
+            for(auto &i:batch) {
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    if(stopping) break;
+                    if(loaded.count(i.key)) continue;
+                }
+                SHFILEINFOW info{};
+                UINT flags=SHGFI_SYSICONINDEX|SHGFI_LARGEICON;
+                if(i.key[0]!=L'@') flags|=SHGFI_USEFILEATTRIBUTES;
+                DWORD attr=i.folder?FILE_ATTRIBUTE_DIRECTORY:FILE_ATTRIBUTE_NORMAL;
+                auto big=(HIMAGELIST)SHGetFileInfoW(i.path.c_str(),attr,&info,sizeof info,flags);
+                int index=big?info.iIcon:-1;
+                auto mini=(HIMAGELIST)SHGetFileInfoW(i.path.c_str(),attr,&info,sizeof info,flags|SHGFI_SMALLICON);
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    if(loaded.size()>=2048) loaded.clear();
+                    loaded.emplace(i.key,index);
+                    if(big) large=big;
+                    if(mini) miniSize=mini;
+                }
+                if(++changed%16==0) PostMessageW(hwnd,Icons,0,0);
+            }
+            if(changed%16) PostMessageW(hwnd,Icons,0,0);
+        }
+        if(SUCCEEDED(hr)) CoUninitialize();
+    }
+public:
+    void start(HWND h) {thread=std::thread([this,h]{run(h);});}
+    void draw(HDC dc,int x,int y,int size,const wstring& base,const Entry& item) {
+        wstring ext=PathFindExtensionW(item.name.c_str());
+        if(!ext.empty()) CharLowerBuffW(ext.data(),DWORD(ext.size()));
+        bool special=!item.dir && (ext==L".exe"||ext==L".lnk"||ext==L".ico");
+        wstring key=item.dir?L"folder":special?L"@"+join(base,item.name):L"file"+ext;
+        int index;
+        HIMAGELIST list;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            auto it=loaded.find(key);
+            if(it==loaded.end()) {
+                if(pending.size()<512 && std::none_of(pending.begin(),pending.end(),
+                   [&](const IconRequest& r){return r.key==key;})) {
+                    pending.push_back({key,special?key.substr(1):L"item"+ext,item.dir});
+                    SetEvent(wake);
+                }
+                return;
+            }
+            index=it->second; list=size<=16?miniSize:large;
+        }
+        if(!list || index<0) return;
+        int cx=0,cy=0;
+        ImageList_GetIconSize(list,&cx,&cy);
+        if(size==cx && size==cy) {
+            ImageList_Draw(list,index,dc,x,y,ILD_TRANSPARENT);
+            return;
+        }
+        HICON icon=nullptr;
+        if(size>cx) {
+            if(!extraLarge) SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&extraLarge));
+            if(extraLarge) extraLarge->GetIcon(index,ILD_TRANSPARENT,&icon);
+        }
+        if(!icon) icon=ImageList_GetIcon(list,index,ILD_TRANSPARENT);
+        if(icon) {
+            DrawIconEx(dc,x,y,icon,size,size,0,nullptr,DI_NORMAL);
+            DestroyIcon(icon);
+        }
+    }
+    ~IconCache() {
+        if(extraLarge) extraLarge->Release();
+        {std::lock_guard<std::mutex> guard(lock);stopping=true;}
+        SetEvent(wake);
+        if(thread.joinable()) thread.join();
+        CloseHandle(wake);
+    }
+};
+
+void fill(HDC dc,RECT r,COLORREF color) {
+    SetDCBrushColor(dc,color);FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
+}
+void roundBox(HDC dc,RECT r,COLORREF color,int radius) {
+    HGDIOBJ pen=SelectObject(dc,GetStockObject(NULL_PEN));
+    HGDIOBJ brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc,color);RoundRect(dc,r.left,r.top,r.right+1,r.bottom+1,radius,radius);
+    SelectObject(dc,pen);SelectObject(dc,brush);
+}
+void label(HDC dc,HFONT font,const wstring& value,RECT r,COLORREF color,UINT fmt=DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS) {
+    HGDIOBJ old=SelectObject(dc,font);SetTextColor(dc,color);
+    DrawTextW(dc,value.c_str(),int(value.size()),&r,fmt|DT_NOPREFIX);
+    SelectObject(dc,old);
+}
+struct Span { LONG start,end; };
+
+// Work in screen coordinates. A move shifts both ends, while a resize
+// adjusts only the edge being dragged. Pick the nearest match on each axis.
+struct SnapAxis {
+    LONG start,end;
+    bool moveStart,moveEnd;
+    int minimum,threshold;
+    LONG offset=0;
+    void consider(LONG delta) {
+        if(std::abs(delta)>threshold) return;
+        if(end-start+(moveEnd?delta:0)-(moveStart?delta:0)<minimum) return;
+        offset=delta;
+        threshold=int(std::abs(delta))-1;
+    }
+    void align(LONG low,LONG high,int gap,bool screen) {
+        if(moveStart) {
+            consider(low-start);
+            consider((screen?low:high)+gap-start);
+        }
+        if(moveEnd) {
+            consider(high-end);
+            consider((screen?high:low)-gap-end);
+        }
+        if(moveStart && moveEnd) consider(low+(high-low-(end-start))/2-start);
+    }
+    // Only widgets in the same row or column participate in spacing.
+    bool space(const vector<Span>& neighbors,Span work,int gap,int reach) {
+        const Span *before=nullptr,*after=nullptr;
+        for(const auto& item:neighbors) {
+            if(item.end<=start+reach-gap && (!before || item.end>before->end)) before=&item;
+            if(item.start>=end-reach+gap && (!after || item.start<after->start)) after=&item;
+        }
+        if(!before && !after) return false;
+        LONG size=end-start;
+        LONG low=before?before->end:work.start;
+        LONG high=after?after->start:work.end;
+        auto fit=[&](LONG target) {
+            if(target<low || target+size>high || std::abs(target-start)>reach) return false;
+            offset=target-start;
+            return true;
+        };
+        // Between two neighbors, split the available space equally.
+        if(before && after && high-low>size && fit(low+(high-low-size)/2)) return true;
+
+        // At the end of a row, repeat the preceding gap if it is nearby.
+        bool fromLeft=before && (!after || start-low<=high-end);
+        LONG reference=LONG_MAX;
+        for(const auto& item:neighbors) {
+            LONG separation=fromLeft?before->start-item.end:item.start-after->end;
+            if(separation>0) reference=std::min(reference,separation);
+        }
+        if(reference!=LONG_MAX && fit(fromLeft?low+reference:high-reference-size)) return true;
+        return fit(fromLeft?low+gap:high-gap-size);
+    }
+    void apply(LONG& low,LONG& high) const {
+        if(moveStart) low+=offset;
+        if(moveEnd) high+=offset;
+    }
+};
+
+// Explorer supplies the verbs, submenus and custom-drawn items for this file.
+class ShellMenu {
+    Microsoft::WRL::ComPtr<IContextMenu> context;
+    Microsoft::WRL::ComPtr<IContextMenu2> menu2;
+    Microsoft::WRL::ComPtr<IContextMenu3> menu3;
+    HMENU menu=CreatePopupMenu();
+    static constexpr UINT first=1;
+public:
+    ShellMenu()=default;
+    ShellMenu(const ShellMenu&)=delete;
+    ShellMenu& operator=(const ShellMenu&)=delete;
+    ~ShellMenu() {if(menu) DestroyMenu(menu);}
+
+    bool populate(HWND window,const wstring& target) {
+        if(!menu) return false;
+        Microsoft::WRL::ComPtr<IShellFolder> folder;
+        PIDLIST_ABSOLUTE absolute=nullptr;
+        if(FAILED(SHParseDisplayName(target.c_str(),nullptr,&absolute,0,nullptr))) return false;
+        PCUITEMID_CHILD item=nullptr;
+        HRESULT hr=SHBindToParent(absolute,IID_PPV_ARGS(&folder),&item);
+        if(SUCCEEDED(hr))
+            hr=folder->GetUIObjectOf(window,1,&item,IID_IContextMenu,nullptr,
+                                     reinterpret_cast<void**>(context.GetAddressOf()));
+        CoTaskMemFree(absolute);
+        if(FAILED(hr)) return false;
+        if(FAILED(context.As(&menu3))) context.As(&menu2);
+        UINT flags=CMF_NORMAL;
+        if(GetKeyState(VK_SHIFT)&0x8000) flags|=CMF_EXTENDEDVERBS;
+        return SUCCEEDED(context->QueryContextMenu(menu,0,first,0x7fff,flags)) && GetMenuItemCount(menu)>0;
+    }
+    bool handle(UINT msg,WPARAM wp,LPARAM lp,LRESULT& result) {
+        if(msg!=WM_INITMENUPOPUP && msg!=WM_DRAWITEM && msg!=WM_MEASUREITEM && msg!=WM_MENUCHAR)
+            return false;
+        if(menu3) return menu3->HandleMenuMsg2(msg,wp,lp,&result)==S_OK;
+        if(!menu2 || msg==WM_MENUCHAR) return false;
+        result=msg==WM_INITMENUPOPUP?0:TRUE;
+        return menu2->HandleMenuMsg(msg,wp,lp)==S_OK;
+    }
+    void show(HWND window,const wstring& target,POINT pt) {
+        SetForegroundWindow(window);
+        if(!populate(window,target)) {
+            notify(window,Text::MenuFailed,AppName);
+            return;
+        }
+        UINT id=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,window,nullptr);
+        PostMessageW(window,WM_NULL,0,0);
+        if(!id) return;
+        wstring directory=parent(target);
+        CMINVOKECOMMANDINFOEX command{sizeof command};
+        command.hwnd=window;
+        command.fMask=CMIC_MASK_UNICODE|CMIC_MASK_PTINVOKE;
+        if(GetKeyState(VK_SHIFT)&0x8000) command.fMask|=CMIC_MASK_SHIFT_DOWN;
+        if(GetKeyState(VK_CONTROL)&0x8000) command.fMask|=CMIC_MASK_CONTROL_DOWN;
+        command.lpVerb=MAKEINTRESOURCEA(id-first);
+        command.lpVerbW=MAKEINTRESOURCEW(id-first);
+        command.lpDirectoryW=directory.c_str();
+        command.nShow=SW_SHOWNORMAL;
+        command.ptInvoke=pt;
+        HRESULT hr=context->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&command));
+        if(FAILED(hr) && hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED) && hr!=E_ABORT)
+            notify(window,Text::ActionFailed,AppName);
+    }
+};
+
+const wchar_t* themeName(Theme theme) {
+    return theme==Classic?tr(Text::Classic):theme==Mica?tr(Text::Mica):
+           theme==Acrylic?tr(Text::Acrylic):palettes[theme].name;
+}
+
+struct Panel;
+struct SettingsWindow;
+struct Board {
+    vector<std::unique_ptr<Panel>> widgets,retired;
+    wstring ini;
+    bool temporary=false,hidden=false;
+    // General settings, shared by every widget.
+    wstring language;
+    bool hideIcons=true,hoverLists=true,snapping=true;
+    std::unique_ptr<SettingsWindow> settings;
+    HANDLE guardStop=nullptr;
+    HWINEVENTHOOK orderHook=nullptr;
+    static inline HWND eventTarget=nullptr;
+    static void CALLBACK onReorder(HWINEVENTHOOK,DWORD,HWND window,LONG object,LONG,DWORD,DWORD) {
+        if(window==GetDesktopWindow() && object==OBJID_CLIENT && eventTarget)
+            PostMessageW(eventTarget,DesktopOrderChanged,0,0);
+    }
+    void attachPrimary();
+    bool create(const wstring& folder,bool restore=false,HWND source=nullptr);
+    void remove(Panel* panel);
+    void saveLayout();
+    void checkDesktop();
+    void openSettings(HWND source);
+    void loadGeneral();
+    void saveGeneral();
+    void setLanguage(const wstring& code);
+    bool applyDesktopIcons() {
+        if(!guardStop) guardStop=guardStopEvent(GetCurrentProcessId());
+        if(!guardStop) return !hideIcons;
+        if(!hideIcons) return SetEvent(guardStop)!=FALSE;
+        ResetEvent(guardStop);
+        return startDesktopGuard();
+    }
+    int run(HINSTANCE instance,int show,int argc,LPWSTR* argv);
+};
+
+struct Panel {
+    HWND h{};
+    Theme theme=Mica;
+    // An empty custom title follows the current folder's name.
+    wstring customTitle;
+    HWND titleEdit=nullptr;
+    wstring heading() const {return customTitle.empty()?title(path):customTitle;}
+    RECT titleBox() const {return {u(48),u(11),action(Views).left-u(6),u(43)};}
+    // Only the words are clickable. The rest of the header moves the widget.
+    bool onTitle(POINT p) const {
+        RECT r=titleBox();
+        if(owner || !PtInRect(&r,p)) return false;
+        HDC dc=GetDC(h);
+        auto old=SelectObject(dc,bold);
+        SIZE size{};
+        wstring name=heading();
+        GetTextExtentPoint32W(dc,name.c_str(),int(name.size()),&size);
+        SelectObject(dc,old);ReleaseDC(h,dc);
+        return p.x<r.left+size.cx+u(4);
+    }
+    bool freeMove() const {return !board || !board->snapping || (GetKeyState(VK_SHIFT)&0x8000);}
+    bool titlePress=false;
+    POINT pressPoint{};
+    ThemeSurface surface;
+    int transparency=ThemeDefault;
+    bool blur=true,layeredText=false;
+    void applySurface() {surface.apply(h,theme,transparency,blur);}
+    void inheritLook(const Panel& other) {
+        theme=other.theme;transparency=other.transparency;blur=other.blur;
+    }
+    const Palette& colors() const {return palettes[theme];}
+    Directory directory;
+    IconCache icons;
+    Result model;
+    Board* board=nullptr;
+    wstring path,section=L"Panel";
+    vector<wstring> history;
+    bool compact=false,busy=true,temporary=false,trayAdded=false,dragScroll=false,tracking=false;
+    bool moving=false,pinned=false;
+    int gridSize=2,listSize=0;
+    Panel* owner=nullptr;
+    std::unique_ptr<Panel> child;
+    int expanded=-1;
+    Entry pendingOpen{};
+    wstring shellTarget;
+    ShellMenu* activeMenu=nullptr;
+    ULONGLONG leaveSince=0;
+    RECT anchor{};
+    bool opensLeft=false;
+    RECT moveOrigin{};
+    HWND preview{};
+    int mode=Desktop, dpi=96, width=0,height=0,scroll=0,sel=-1,hover=-1,button=-1,grab=0;
+    HFONT normal{},bold{},miniSize{},symbol{};
+    NOTIFYICONDATAW nid{};
+    UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
+    int u(int n) const {return MulDiv(n,dpi,96);}
+    void snap(RECT& proposed,WPARAM edge) const {
+        bool move=edge==0;
+        bool movedX=std::abs(proposed.left-moveOrigin.left)>u(FineMove);
+        bool movedY=std::abs(proposed.top-moveOrigin.top)>u(FineMove);
+        if(move && !movedX && !movedY) return;
+        HMONITOR monitor=MonitorFromRect(&proposed,MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof info};
+        if(!GetMonitorInfoW(monitor,&info)) return;
+        bool left=move || edge==WMSZ_LEFT || edge==WMSZ_TOPLEFT || edge==WMSZ_BOTTOMLEFT;
+        bool right=move || edge==WMSZ_RIGHT || edge==WMSZ_TOPRIGHT || edge==WMSZ_BOTTOMRIGHT;
+        bool upper=move || edge==WMSZ_TOP || edge==WMSZ_TOPLEFT || edge==WMSZ_TOPRIGHT;
+        bool lower=move || edge==WMSZ_BOTTOM || edge==WMSZ_BOTTOMLEFT || edge==WMSZ_BOTTOMRIGHT;
+        int distance=u(AlignDistance);
+        SnapAxis x{proposed.left,proposed.right,left,right,u(MinWidth),distance};
+        SnapAxis y{proposed.top,proposed.bottom,upper,lower,u(MinHeight),distance};
+        int gap=u(WidgetGap);
+        x.align(info.rcWork.left,info.rcWork.right,gap,true);
+        y.align(info.rcWork.top,info.rcWork.bottom,gap,true);
+        vector<Span> rowNeighbors,columnNeighbors;
+        for(const auto& other:board->widgets) {
+            if(other.get()==this || IsIconic(other->h) || !IsWindowVisible(other->h)) continue;
+            RECT r{},intersection{};
+            if(!GetWindowRect(other->h,&r) || !IntersectRect(&intersection,&r,&info.rcMonitor)) continue;
+            x.align(r.left,r.right,gap,false);
+            y.align(r.top,r.bottom,gap,false);
+            if(move && r.top<proposed.bottom && proposed.top<r.bottom)
+                rowNeighbors.push_back({r.left,r.right});
+            if(move && r.left<proposed.right && proposed.left<r.right)
+                columnNeighbors.push_back({r.top,r.bottom});
+        }
+        auto work=info.rcWork;
+        bool inRow=move && x.space(rowNeighbors,{work.left,work.right},gap,u(SpacingDistance));
+        bool inColumn=move && y.space(columnNeighbors,{work.top,work.bottom},gap,u(SpacingDistance));
+        if(!move || movedX || inRow || inColumn) x.apply(proposed.left,proposed.right);
+        if(!move || movedY || inRow || inColumn) y.apply(proposed.top,proposed.bottom);
+    }
+    // Cache one premultiplied alpha surface for the duration of the drag.
+    bool drawPreview(int w,int ht) {
+        BITMAPINFO info{};
+        auto& b=info.bmiHeader;
+        b.biSize=sizeof b;b.biWidth=w;b.biHeight=-ht;b.biPlanes=1;b.biBitCount=32;
+        HDC dc=CreateCompatibleDC(nullptr);
+        if(!dc) return false;
+        void* bits=nullptr;
+        HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if(!bitmap) {DeleteDC(dc);return false;}
+        auto old=SelectObject(dc,bitmap);
+        auto pixels=static_cast<DWORD*>(bits);
+        int radius=u(16),stroke=u(2),glow=u(9);
+        for(int y=0;y<ht;++y) {
+            int dy=std::min(y,ht-1-y);
+            for(int x=0;x<w;++x) {
+                int dx=std::min(x,w-1-x);
+                double depth=std::min(dx,dy)+0.5;
+                if(dx<radius && dy<radius)
+                    depth=radius-std::hypot(radius-dx-0.5,radius-dy-0.5);
+                double rim=std::clamp(std::min(depth,stroke+1.0-depth),0.0,1.0);
+                double fade=std::clamp(1.0-depth/glow,0.0,1.0);
+                int alpha=depth<0?0:int(20+40*fade*fade+180*rim);
+                COLORREF tint=colors().accent;
+                int red=int(GetRValue(tint)+(255-GetRValue(tint))*rim*0.25);
+                int green=int(GetGValue(tint)+(255-GetGValue(tint))*rim*0.25);
+                int blue=int(GetBValue(tint)+(255-GetBValue(tint))*rim*0.25);
+                *pixels++=(DWORD(alpha)<<24)|DWORD(red*alpha/255<<16)|
+                          DWORD(green*alpha/255<<8)|DWORD(blue*alpha/255);
+            }
+        }
+        BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+        POINT origin{};SIZE size{w,ht};
+        BOOL ok=UpdateLayeredWindow(preview,nullptr,nullptr,&size,dc,&origin,0,&blend,ULW_ALPHA);
+        SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+        return ok!=FALSE;
+    }
+    void previewMove(const RECT& current) {
+        if(!board || board->hidden || !IsWindowVisible(h)) return;
+        RECT target=current;
+        if(!freeMove()) snap(target,0);
+        if(EqualRect(&target,&current)) {
+            if(preview) ShowWindow(preview,SW_HIDE);
+            return;
+        }
+        int w=target.right-target.left,ht=target.bottom-target.top;
+        RECT previous{};
+        if(preview) GetWindowRect(preview,&previous);
+        if(!preview) {
+            preview=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT,
+                L"STATIC",nullptr,WS_POPUP,target.left,target.top,w,ht,
+                h,nullptr,GetModuleHandleW(nullptr),nullptr);
+            if(!preview) return;
+        }
+        if(previous.right-previous.left!=w || previous.bottom-previous.top!=ht) {
+            if(!drawPreview(w,ht)) {DestroyWindow(preview);preview=nullptr;return;}
+        }
+        SetWindowPos(preview,HWND_TOP,target.left,target.top,w,ht,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
+    void finishMove() {
+        if(preview) {DestroyWindow(preview);preview=nullptr;}
+        if(!moving) return;
+        moving=false;
+        if(freeMove() || IsIconic(h) || IsZoomed(h)) return;
+        RECT current{};
+        if(!GetWindowRect(h,&current)) return;
+        RECT target=current;
+        snap(target,0);
+        if(!EqualRect(&target,&current))
+            SetWindowPos(h,nullptr,target.left,target.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+    int count() const {return int(model.files.size());}
+    int top() const {return u(owner?42:62);}
+    int bottom() const {return height-u(owner?8:31);}
+    int sizeIndex() const {return compact?listSize:gridSize;}
+    int iconSize() const {return IconSizes[sizeIndex()];}
+    int row() const {return u(iconSize()+(compact?20:60));}
+    int cols() const {return compact?1:std::max(1,(width-u(24))/u(66+iconSize()));}
+    int cell() const {return (width-u(24))/cols();}
+    int contents() const {return ((count()+cols()-1)/cols())*row();}
+    int view() const {return std::max(1,bottom()-top());}
+    int limit() const {return std::max(0,contents()-view());}
+    RECT box(int i) const {
+        int x=u(10)+(i%cols())*cell(),y=top()+i/cols()*row()-scroll;
+        return {x,y,x+cell(),y+row()};
+    }
+    RECT thumb() const {
+        int length=std::min(view(),std::max(u(24),MulDiv(view(),view(),std::max(1,contents()))));
+        int y=top()+MulDiv(scroll,view()-length,std::max(1,limit()));
+        return {width-u(9),y,width-u(5),y+length};
+    }
+    RECT action(int id) const {
+        int x=id==Back?u(10):width-u(id==Views?78:44);
+        return {x,u(11),x+u(32),u(43)};
+    }
+    int hit(POINT p) const {
+        if(p.y<top() || p.y>=bottom() || p.x<u(10) || p.x>=u(10)+cols()*cell()) return -1;
+        int i=(p.y-top()+scroll)/row()*cols()+(p.x-u(10))/std::max(1,cell());
+        return i<count()?i:-1;
+    }
+    int control(POINT p) const {
+        if(owner) return -1;
+        for(int id:{Back,Views,Menu}) {
+            RECT r=action(id); if(PtInRect(&r,p)) return id;
+        }
+        return -1;
+    }
+    void paintAgain() {InvalidateRect(h,nullptr,FALSE);}
+    void setScroll(int value) {
+        closeChild();
+        scroll=std::clamp(value,0,limit());hover=-1;paintAgain();
+    }
+    void focus(int index) {
+        if(!count()) return;
+        sel=std::clamp(index,0,count()-1);
+        RECT r=box(sel);
+        if(r.top<top()) setScroll(scroll+r.top-top());
+        else if(r.bottom>bottom()) setScroll(scroll+r.bottom-bottom());
+        paintAgain();
+    }
+    void clearFonts() {
+        for(auto f:{normal,bold,miniSize,symbol}) if(f) DeleteObject(f);
+    }
+    void fonts() {
+        clearFonts();
+        auto make=[this](int size,int weight,const wchar_t* face) {
+            return CreateFontW(-u(size),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,face);
+        };
+        normal=make(14,400,L"Segoe UI");bold=make(17,600,L"Segoe UI");
+        miniSize=make(12,400,L"Segoe UI");symbol=make(16,400,L"Segoe MDL2 Assets");
+    }
+    ~Panel(){clearFonts();}
+    int get(const wchar_t *key,int def) const {
+        if(!board || board->ini.empty()) return def;
+        return int(GetPrivateProfileIntW(section.c_str(),key,def,board->ini.c_str()));
+    }
+    void save() {
+        if(owner || !board || board->ini.empty() || !h) return;
+        auto put=[this](const wchar_t* key,const wstring& value) {
+            WritePrivateProfileStringW(section.c_str(),key,value.c_str(),board->ini.c_str());
+        };
+        WINDOWPLACEMENT placement{sizeof placement};
+        RECT r{};
+        if(IsIconic(h) && GetWindowPlacement(h,&placement)) r=placement.rcNormalPosition;
+        else GetWindowRect(h,&r);
+        put(L"X",std::to_wstring(r.left));put(L"Y",std::to_wstring(r.top));
+        put(L"W",std::to_wstring(r.right-r.left));put(L"H",std::to_wstring(r.bottom-r.top));
+        put(L"List",std::to_wstring(compact));put(L"Mode",std::to_wstring(mode));
+        put(L"Pinned",std::to_wstring(pinned));
+        put(L"Theme",std::to_wstring(theme));
+        put(L"Transparency",std::to_wstring(transparency));put(L"Blur",std::to_wstring(blur));
+        put(L"GridIcon",std::to_wstring(gridSize));put(L"ListIcon",std::to_wstring(listSize));
+        put(L"Path",path);
+        // Quotes preserve spaces and are removed when Windows reads the value.
+        put(L"Title",L"\""+customTitle+L"\"");
+    }
+    void load() {
+        if(!board->ini.empty()) {
+            wchar_t buf[32768]{};
+            GetPrivateProfileStringW(section.c_str(),L"Path",L"",buf,32768,board->ini.c_str());
+            path=buf;
+            wchar_t name[256]{};
+            GetPrivateProfileStringW(section.c_str(),L"Title",L"",name,256,board->ini.c_str());
+            customTitle=name;
+        }
+        if(path.empty() && section!=L"Panel") return;
+        if(path.empty()) path=known(FOLDERID_Desktop);
+        if(path.empty()) path=known(FOLDERID_Profile);
+        compact=get(L"List",0)!=0;
+        pinned=get(L"Pinned",0)!=0;
+        int savedTheme=get(L"Theme",Mica);
+        theme=savedTheme>=0 && savedTheme<ThemeCount?Theme(savedTheme):Mica;
+        transparency=std::clamp(get(L"Transparency",ThemeDefault),ThemeDefault,100);
+        blur=get(L"Blur",1)!=0;
+        gridSize=std::clamp(get(L"GridIcon",2),0,LastSize);
+        listSize=std::clamp(get(L"ListIcon",0),0,LastSize);
+        mode=std::clamp(get(L"Mode",Desktop),int(Desktop),int(Top));
+    }
+    void navigate(wstring dest,bool remember=true) {
+        if(dest.empty()) return;
+        closeChild();
+        if(dest!=path) {
+            if(remember) {
+                if(history.size()>=64) history.erase(history.begin());
+                history.push_back(path);
+            }
+            model=Result{};scroll=0;sel=hover=-1;
+            path=std::move(dest);
+        }
+        busy=true; directory.request(path);paintAgain();
+    }
+    void update() {
+        auto next=directory.take(); if(!next) return;
+        wstring before=sel>=0?model.files[sel].name:L"";
+        model=std::move(*next);busy=false;sel=-1;
+        if(!before.empty()) for(int i=0;i<count();++i) {
+            if(model.files[i].name==before){sel=i;break;}
+        }
+        if(owner) placeFlyout();
+        setScroll(scroll);
+    }
+    void closeChild() {
+        KillTimer(h,HoverTimer);
+        if(!child) return;
+        KillTimer(h,LeaveTimer);
+        if(IsWindow(child->h)) DestroyWindow(child->h);
+        child.reset();
+        expanded=-1;
+        leaveSince=0;
+        paintAgain();
+    }
+    void placeFlyout() {
+        MONITORINFO info{sizeof info};
+        if(!GetMonitorInfoW(MonitorFromRect(&anchor,MONITOR_DEFAULTTONEAREST),&info)) return;
+        RECT work=info.rcWork;
+        int w=std::min(u(272),int(work.right-work.left));
+        int rows=busy?2:std::clamp(count(),1,12);
+        int ht=std::min(top()+u(8)+rows*row(),int(work.bottom-work.top));
+        int x=anchor.right;
+        // Start on the roomier side, then keep the same direction for descendants.
+        opensLeft=owner->owner?owner->opensLeft:anchor.left-work.left>work.right-anchor.right;
+        if(x+w>work.right) opensLeft=true;
+        if(anchor.left-w<work.left) opensLeft=false;
+        if(opensLeft) x=anchor.left-w;
+        x=std::clamp(x,int(work.left),int(work.right)-w);
+        int y=anchor.top-top();
+        if(owner->owner && opensLeft!=owner->opensLeft) y+=row();
+        y=std::clamp(y,int(work.top),int(work.bottom)-ht);
+        SetWindowPos(h,HWND_TOP,x,y,w,ht,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
+    void openChild() {
+        KillTimer(h,HoverTimer);
+        const Board* shared=rootPanel()->board;
+        if(shared && !shared->hoverLists) return;
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        if(WindowFromPoint(cursor)!=h || hover<0 || hover>=count() || hover==expanded) return;
+        POINT local=cursor;ScreenToClient(h,&local);
+        if(hit(local)!=hover || !model.files[hover].dir) return;
+        closeChild();
+        auto next=std::make_unique<Panel>();
+        next->owner=this;
+        next->inheritLook(*this);
+        next->mode=Floating;
+        next->temporary=next->compact=true;
+        next->path=join(path,model.files[hover].name);
+        RECT r=box(hover);
+        r.top=std::max(r.top,LONG(top()));
+        if(owner) {r.left=0;r.right=width;}
+        else if(compact) {
+            r.left=std::max(r.left,local.x-u(24));
+            r.right=std::min(r.right,local.x+u(24));
+        }
+        MapWindowPoints(h,nullptr,reinterpret_cast<POINT*>(&r),2);
+        next->anchor=r;
+        if(!CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,ClassName,AppName,WS_POPUP,
+            r.left,r.top,u(272),u(122),h,nullptr,GetModuleHandleW(nullptr),next.get())) return;
+        expanded=hover;
+        child=std::move(next);
+        child->placeFlyout();
+        SetTimer(h,LeaveTimer,80,nullptr);
+        paintAgain();
+    }
+    void checkPointer() {
+        if(!child) return;
+        POINT cursor{};GetCursorPos(&cursor);
+        HWND under=WindowFromPoint(cursor);
+        bool inside=under==h && hover==expanded;
+        for(Panel* next=child.get();next;next=next->child.get()) {
+            if(under==next->h) {inside=true;break;}
+        }
+        if(inside) leaveSince=0;
+        else if(!leaveSince) leaveSince=GetTickCount64();
+        else if(GetTickCount64()-leaveSince>=400) closeChild();
+    }
+    Panel* rootPanel() {
+        Panel* root=this;
+        while(root->owner) root=root->owner;
+        return root;
+    }
+    void chooseChild(POINT p) {
+        int index=hit(p);
+        if(index<0 && p.y>=top()) return;
+        Panel* root=rootPanel();
+        // Opening an item closes the entire popup tree. Let this handler return first.
+        root->pendingOpen=index<0?Entry{path,true}:Entry{join(path,model.files[index].name),model.files[index].dir};
+        PostMessageW(root->h,OpenFlyoutItem,0,0);
+    }
+    void requestShellMenu(POINT pt) {
+        Panel* root=rootPanel();
+        if(root->activeMenu || !root->shellTarget.empty()) return;
+        if(pt.x==-1 && pt.y==-1) GetCursorPos(&pt);
+        POINT local=pt;
+        ScreenToClient(h,&local);
+        int index=hit(local);
+        if(index<0) return;
+        closeChild();
+        sel=index;paintAgain();
+        root->shellTarget=join(path,model.files[index].name);
+        // Host the modal menu on the widget, since shell actions can remove the flyout.
+        PostMessageW(root->h,ShowShellMenu,0,MAKELPARAM(pt.x,pt.y));
+    }
+    void showShellMenu(POINT pt) {
+        if(activeMenu || shellTarget.empty()) return;
+        ShellMenu menu;
+        activeMenu=&menu;
+        menu.show(h,shellTarget,pt);
+        activeMenu=nullptr;
+        shellTarget.clear();
+        for(Panel* panel=this;panel;panel=panel->child.get()) {
+            panel->leaveSince=0;
+            if(panel->owner) {panel->sel=-1;panel->paintAgain();}
+            // Take any directory change that arrived during the modal menu loop.
+            PostMessageW(panel->h,Updated,0,0);
+        }
+    }
+    void label(HDC dc,HFONT font,const wstring& value,RECT r,COLORREF color,
+               UINT fmt=DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS) {
+        // Muted text needs a predictable background to be readable.
+        COLORREF front=transparency>=30 && color==colors().dim?colors().text:color;
+        if(!layeredText || !surface.text(dc,font,value,r,front,fmt)) ::label(dc,font,value,r,front,fmt);
+    }
+    void paint(HDC dc,DWORD* pixels=nullptr) {
+        layeredText=pixels!=nullptr;
+        SetBkMode(dc,TRANSPARENT);
+        if(pixels) surface.background(pixels,width,height,dpi);
+        else fill(dc,{0,0,width,height},colors().base);
+        if(owner) {
+            label(dc,bold,title(path),{u(16),0,width-u(12),u(39)},colors().accent);
+            fill(dc,{u(12),top()-u(4),width-u(12),top()-u(4)+1},colors().line);
+        } else paintHeader(dc);
+        paintContents(dc);
+        if(owner) return;
+        paintStatus(dc);
+    }
+    void renderWindow(HDC dc,bool live) {
+        if(width<=0 || height<=0) return;
+        BITMAPINFO info{};
+        auto& header=info.bmiHeader;
+        header.biSize=sizeof header;header.biWidth=width;header.biHeight=-height;
+        header.biPlanes=1;header.biBitCount=32;
+        void* bits=nullptr;
+        HDC buffer=CreateCompatibleDC(dc);
+        HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if(buffer && bitmap) {
+            auto old=SelectObject(buffer,bitmap);
+            auto pixels=static_cast<DWORD*>(bits);
+            paint(buffer,pixels);
+            GdiFlush();
+            surface.composite(pixels,live);
+            BitBlt(dc,0,0,width,height,buffer,0,0,SRCCOPY);
+            SelectObject(buffer,old);
+        } else paint(dc);
+        if(bitmap) DeleteObject(bitmap);
+        if(buffer) DeleteDC(buffer);
+    }
+    void tile(HDC dc,RECT r,bool active) {
+        if(surface.glassTile(dc,r,active)) return;
+        const auto& c=colors();
+        roundBox(dc,r,active?c.selection:c.hover,u(c.radius));
+    }
+    void paintHeader(HDC dc) {
+        const auto& c=colors();
+        fill(dc,{u(15),u(53),width-u(15),u(53)+1},c.line);
+        fill(dc,{u(15),bottom()+u(3),width-u(15),bottom()+u(3)+1},c.line);
+        for(int id:{Back,Views,Menu}) {
+            RECT r=action(id);
+            if(id==button) tile(dc,r,false);
+            const wchar_t *glyph=id==Back?(history.empty()?L"\xE74A":L"\xE72B"):
+                  id==Views?(compact?L"\xE80A":L"\xEA37"):L"\xE712";
+            label(dc,symbol,glyph,r,c.dim,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        }
+        label(dc,bold,heading(),titleBox(),c.text);
+    }
+    void paintContents(HDC dc) {
+        const auto& c=colors();
+        int saved=SaveDC(dc);
+        IntersectClipRect(dc,0,top(),width,bottom());
+        int first=scroll/row()*cols();
+        for(int i=first;i<count();++i) {
+            RECT r=box(i);if(r.top>=bottom())break;
+            auto& f=model.files[i];
+            if(i==sel || i==hover || i==expanded)
+                tile(dc,{r.left+u(2),r.top+u(1),r.right-u(2),r.bottom-u(1)},i==sel);
+            int size=u(iconSize());
+            int x=compact?r.left+u(owner && opensLeft?24:12):(r.left+r.right-size)/2;
+            int y=r.top+u(10);
+            icons.draw(dc,x,y,size,path,f);
+            if(compact) {
+                label(dc,normal,f.name,{x+size+u(10),r.top,r.right-u(owner && f.dir && !opensLeft?26:8),r.bottom},c.text);
+                if(owner && f.dir) {
+                    int arrow=opensLeft?r.left:r.right-u(20);
+                    label(dc,symbol,opensLeft?L"\xE76B":L"\xE76C",{arrow,r.top,arrow+u(20),r.bottom},c.dim);
+                }
+            }
+            else {
+                RECT txt{r.left+u(5),y+size+u(5),r.right-u(5),r.bottom-u(7)};
+                label(dc,normal,f.name,txt,c.text,DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
+            }
+        }
+        if(!count()) {
+            const wchar_t* state=tr(busy?Text::Loading:model.error?Text::AccessFailed:Text::EmptyFolder);
+            const UINT reading=rightToLeft()?DT_RTLREADING:0;
+            if(owner) {
+                label(dc,normal,state,{u(16),top(),width-u(12),bottom()},c.dim,
+                    DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|(reading?reading|DT_RIGHT:DT_LEFT));
+                RestoreDC(dc,saved);
+                return;
+            }
+            int mid=(top()+bottom())/2;
+            label(dc,bold,state,{0,mid-u(27),width,mid},c.text,reading|DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            label(dc,normal,busy?L"":tr(model.error?Text::RetryHint:Text::EmptyHint),
+                {0,mid,width,mid+u(28)},c.dim,reading|DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        }
+        RestoreDC(dc,saved);
+        if(limit()>0) roundBox(dc,thumb(),c.dim,u(4));
+    }
+    void paintStatus(HDC dc) {
+        const auto& c=colors();
+        int cy=height-u(14);
+        roundBox(dc,{u(18),cy-u(3),u(24),cy+u(3)},busy?c.dim:model.watching&&!model.error?c.accent:RGB(252,179,97),u(6));
+        wstring msg=busy?wstring(tr(Text::Loading)):
+            model.error?wstring(tr(Text::AccessError))+L" · "+std::to_wstring(model.error):
+            tr(Text::ItemCount,std::to_wstring(count()));
+        if(!busy && !model.error && !model.watching) msg+=L" · "+wstring(tr(Text::RefreshHint));
+        if(sel>=0) msg+=L"   /   "+model.files[sel].name;
+        label(dc,miniSize,msg,{u(31),cy-u(12),width-u(105),cy+u(12)},c.dim);
+        label(dc,miniSize,tr(mode==Desktop?Text::StatusDesktop:mode==Top?Text::StatusTop:Text::StatusWindow),
+            {width-u(103),cy-u(12),width-u(24),cy+u(12)},c.dim,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+        if(pinned) {
+            label(dc,symbol,L"\xE72E",{width-u(22),cy-u(12),width-u(2),cy+u(12)},c.accent);
+            return;
+        }
+        for(int i=0;i<3;i++) for(int j=0;j<3-i;j++) {
+            int x=width-u(6+4*i),y=height-u(6+4*j);
+            fill(dc,{x,y,x+u(2),y+u(2)},c.dim);
+        }
+    }
+
+    void placeAfter(HWND preceding) {
+        SetWindowPos(h,preceding,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOSENDCHANGING);
+    }
+    void position() {
+        placeAfter(mode==Desktop?HWND_BOTTOM:mode==Top?HWND_TOPMOST:HWND_NOTOPMOST);
+        if(mode==Desktop && board) board->checkDesktop();
+        paintAgain();
+    }
+    void addTray() {
+        if(temporary || !board || board->widgets.empty() || board->widgets.front().get()!=this) return;
+        nid.cbSize=sizeof nid;nid.hWnd=h;nid.uID=1;nid.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
+        nid.uCallbackMessage=Tray;
+        nid.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+        SHSTOCKICONINFO si{};si.cbSize=sizeof si;
+        if(SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER,SHGSI_ICON|SHGSI_SMALLICON,&si))) nid.hIcon=si.hIcon;
+        wcscpy_s(nid.szTip,AppName);
+        trayAdded=Shell_NotifyIconW(NIM_ADD,&nid)!=FALSE;
+        if(si.hIcon) DestroyIcon(si.hIcon);
+    }
+    void pick(bool add) {
+        IFileOpenDialog* dialog=nullptr;
+        if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) return;
+        DWORD opts=0;dialog->GetOptions(&opts);
+        if(add) opts|=FOS_ALLOWMULTISELECT;
+        dialog->SetOptions(opts|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_DONTADDTORECENT);
+        dialog->SetTitle(tr(add?Text::PickAdd:Text::PickChange));
+        IShellItemArray* items=nullptr;
+        if(SUCCEEDED(dialog->Show(h)) && SUCCEEDED(dialog->GetResults(&items))) {
+            DWORD n=0;items->GetCount(&n);
+            bool failed=false;
+            for(DWORD i=0;i<n;++i) {
+                IShellItem* item=nullptr;
+                if(FAILED(items->GetItemAt(i,&item))) continue;
+                PWSTR str=nullptr;
+                if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&str))) {
+                    if(!add) navigate(str);
+                    else if(!board->create(str,false,h)) failed=true;
+                    CoTaskMemFree(str);
+                }
+                item->Release();
+            }
+            items->Release();
+            if(add) board->saveLayout();
+            if(failed) notify(h,Text::CreateFailed,AppName);
+        }
+        dialog->Release();
+    }
+    static LRESULT CALLBACK titleProc(HWND edit,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
+        HWND panel=reinterpret_cast<HWND>(data);
+        if(msg==WM_KEYDOWN && (wp==VK_RETURN || wp==VK_ESCAPE)) {
+            PostMessageW(panel,TitleEdited,wp==VK_RETURN,reinterpret_cast<LPARAM>(edit));
+            return 0;
+        }
+        if(msg==WM_CHAR && (wp==VK_RETURN || wp==VK_ESCAPE)) return 0;
+        if(msg==WM_KILLFOCUS) PostMessageW(panel,TitleEdited,TRUE,reinterpret_cast<LPARAM>(edit));
+        if(msg==WM_CLOSE) {PostMessageW(panel,TitleEdited,FALSE,reinterpret_cast<LPARAM>(edit));return 0;}
+        if(msg==WM_NCDESTROY) RemoveWindowSubclass(edit,titleProc,id);
+        return DefSubclassProc(edit,msg,wp,lp);
+    }
+    void editTitle() {
+        if(owner || titleEdit) return;
+        // A separate opaque window: child controls lose their alpha on glass.
+        RECT r=titleBox();
+        MapWindowPoints(h,nullptr,reinterpret_cast<POINT*>(&r),2);
+        titleEdit=CreateWindowExW(WS_EX_TOOLWINDOW,L"EDIT",heading().c_str(),
+            WS_POPUP|WS_BORDER|ES_AUTOHSCROLL,r.left-u(4),r.top,r.right-r.left+u(4),r.bottom-r.top,
+            h,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!titleEdit) return;
+        SetWindowSubclass(titleEdit,titleProc,1,reinterpret_cast<DWORD_PTR>(h));
+        SendMessageW(titleEdit,WM_SETFONT,reinterpret_cast<WPARAM>(bold),TRUE);
+        SendMessageW(titleEdit,EM_SETLIMITTEXT,100,0);
+        SendMessageW(titleEdit,EM_SETSEL,0,-1);
+        if(board && board->hidden) return;
+        ShowWindow(titleEdit,SW_SHOW);
+        SetForegroundWindow(titleEdit);SetFocus(titleEdit);
+    }
+    void finishTitle(bool accept) {
+        HWND edit=std::exchange(titleEdit,nullptr);
+        if(accept) {
+            wchar_t buf[128]{};
+            GetWindowTextW(edit,buf,128);
+            wstring name=buf;
+            auto start=name.find_first_not_of(L" \t"),end=name.find_last_not_of(L" \t");
+            name=start==wstring::npos?L"":name.substr(start,end-start+1);
+            // Leaving the folder's own name untouched keeps it automatic.
+            if(name!=heading()) customTitle=name;
+        }
+        DestroyWindow(edit);
+        paintAgain();
+        if(accept) save();
+    }
+    void execute(int command,wstring target=L"",bool dir=false) {
+        closeChild();
+        if(command>=ThemeMenu && command<ThemeMenu+ThemeCount) {
+            theme=Theme(command-ThemeMenu);
+            applySurface();
+            paintAgain();save();return;
+        }
+        if(command>=ThemeLook && command<=TransparencyMenu+10) {
+            transparency=command==ThemeLook?ThemeDefault:(command-TransparencyMenu)*10;
+            if(command==ThemeLook) blur=true;
+            applySurface();
+            paintAgain();save();return;
+        }
+        if(command==BlurOff || command==BlurOn) {
+            // System materials have a fixed blur, so switch to a custom look.
+            if(transparency==ThemeDefault) transparency=themeTransparency(theme);
+            blur=command==BlurOn;
+            applySurface();
+            paintAgain();save();return;
+        }
+        if(command>=SizeMenu && command<=SizeMenu+LastSize) {
+            (compact?listSize:gridSize)=command-SizeMenu;
+            setScroll(0);
+            if(sel>=0) focus(sel);
+            save();return;
+        }
+        if(target.empty() && sel>=0 && sel<count()) {
+            target=join(path,model.files[sel].name);dir=model.files[sel].dir;
+        }
+        switch(command) {
+        case Back:
+            if(!history.empty()) {
+                wstring dest=history.back(); history.pop_back(); navigate(dest,false);
+            } else navigate(parent(path),false);
+            break;
+        case Up: navigate(parent(path));break;
+        case Choose: pick(false);break;
+        case AddWidget: pick(true);break;
+        case RemoveWidget: board->remove(this);return;
+        case Rename: editTitle();return;
+        case Settings: if(board && !board->ini.empty()) board->openSettings(h);return;
+        case Pin: pinned=!pinned;paintAgain();break;
+        case Open: case Explorer:
+            if(command==Explorer) target=path;
+            else if(target.empty())break;
+            else if(dir){navigate(target);break;}
+            if((INT_PTR)ShellExecuteW(h,L"open",target.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+                notify(h,Text::OpenFailed,AppName);
+            break;
+        case Copy:
+            if(!target.empty() && OpenClipboard(h)) {
+                SIZE_T n=(target.size()+1)*sizeof(wchar_t);
+                HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,n);
+                if(mem) {
+                    if(void* ptr=GlobalLock(mem)) {
+                        memcpy(ptr,target.c_str(),n);GlobalUnlock(mem);
+                        EmptyClipboard();
+                        if(SetClipboardData(CF_UNICODETEXT,mem)) mem=nullptr;
+                    }
+                    if(mem) GlobalFree(mem);
+                }
+                CloseClipboard();
+            }
+            break;
+        case Reveal:
+            if(!target.empty()) {
+                auto pidl=ILCreateFromPathW(target.c_str());
+                if(pidl){SHOpenFolderAndSelectItems(pidl,0,nullptr,0);ILFree(pidl);}
+            }
+            break;
+        case Refresh: navigate(path,false);break;
+        case List: case Grid: case Views:
+            compact=command==Views?!compact:command==List;
+            setScroll(0);if(sel>=0)focus(sel);break;
+        case Desktop: case Floating: case Top:
+            mode=command;position();break;
+        case Quit: PostQuitMessage(0);return;
+        }
+        save();
+    }
+    void popup(POINT pt,bool file) {
+        closeChild();
+        HMENU m=CreatePopupMenu();
+        wstring target;
+        bool dir=false;
+        auto item=[](HMENU menu,int id,const wstring& name,bool checked) {
+            AppendMenuW(menu,MF_STRING|(checked?MF_CHECKED:0),id,name.c_str());
+        };
+        auto add=[&](int id,Text name,const wchar_t* keys=L"",bool checked=false) {
+            item(m,id,tr(name)+wstring(*keys?L"\t":L"")+keys,checked);
+        };
+        auto submenu=[&](HMENU menu,Text name) {
+            AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(menu),tr(name));
+        };
+        auto sep=[&]{AppendMenuW(m,MF_SEPARATOR,0,nullptr);};
+        if(file && sel>=0 && sel<count()) {
+            target=join(path,model.files[sel].name);dir=model.files[sel].dir;
+            add(Open,Text::Open,L"Enter");add(Reveal,Text::Reveal);add(Copy,Text::CopyPath,L"Ctrl+C");sep();
+        }
+        add(AddWidget,Text::AddWidget,L"Ctrl+N");
+        add(Choose,Text::ChangeFolder,L"Ctrl+O");
+        add(Rename,Text::ChangeTitle,L"F2");
+        if(board && board->widgets.size()>1) add(RemoveWidget,Text::RemoveWidget);
+        sep();
+        add(Explorer,Text::Explore,L"Ctrl+E");
+        add(Up,Text::ParentFolder,L"Alt+↑");add(Refresh,Text::Refresh,L"F5");sep();
+        add(Grid,Text::IconGrid,L"",!compact);add(List,Text::CompactList,L"",compact);
+        HMENU sizes=CreatePopupMenu();
+        for(int i=0;i<=LastSize;++i) {
+            wstring caption=std::to_wstring(IconSizes[i])+L" px";
+            AppendMenuW(sizes,MF_STRING|(i==sizeIndex()?MF_CHECKED:0),SizeMenu+i,caption.c_str());
+        }
+        submenu(sizes,Text::IconSize);
+        HMENU themes=CreatePopupMenu();
+        for(int i=0;i<ThemeCount;++i)
+            item(themes,ThemeMenu+i,themeName(Theme(i)),i==theme);
+        submenu(themes,Text::ThemeMenu);
+        const bool custom=transparency!=ThemeDefault;
+        HMENU levels=CreatePopupMenu();
+        item(levels,ThemeLook,tr(Text::ThemeDefault),!custom);
+        AppendMenuW(levels,MF_SEPARATOR,0,nullptr);
+        for(int i=0;i<=10;++i) {
+            wstring caption=std::to_wstring(i*10);
+            caption=!wcscmp(languages[currentLanguage].code,L"tr")?L"%"+caption:caption+L"%";
+            if(i==0 || i==10) caption+=L" ("+wstring(tr(i?Text::Transparent:Text::Opaque))+L")";
+            item(levels,TransparencyMenu+i,caption,transparency==i*10);
+        }
+        submenu(levels,Text::Transparency);
+        HMENU blurs=CreatePopupMenu();
+        item(blurs,ThemeLook,tr(Text::ThemeDefault),!custom);
+        AppendMenuW(blurs,MF_SEPARATOR,0,nullptr);
+        item(blurs,BlurOff,tr(Text::Off),custom && !blur);
+        item(blurs,BlurOn,tr(Text::On),custom && blur);
+        submenu(blurs,Text::Blur);
+        sep();
+        add(Pin,pinned?Text::Unpin:Text::Pin,L"",pinned);
+        add(Desktop,Text::DesktopMode,L"",mode==Desktop);
+        add(Floating,Text::NormalWindow,L"",mode==Floating);add(Top,Text::AlwaysOnTop,L"",mode==Top);sep();
+        if(board && !board->ini.empty()) add(Settings,Text::SettingsMenu,L"Ctrl+,");
+        add(Quit,Text::Quit,L"Alt+F4");
+        SetForegroundWindow(h);
+        int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY|(rightToLeft()?TPM_LAYOUTRTL:0),pt.x,pt.y,0,h,nullptr);
+        DestroyMenu(m);PostMessageW(h,WM_NULL,0,0);
+        if(id) execute(id,target,dir);
+    }
+    LRESULT handle(UINT msg,WPARAM wp,LPARAM lp) {
+        POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        LRESULT result=0;
+        if(activeMenu && activeMenu->handle(msg,wp,lp,result)) return result;
+        if(!owner && taskbar && msg==taskbar){addTray();position();return 0;}
+        switch(msg) {
+        case WM_CREATE: {
+            dpi=GetDpiForWindow(h); fonts();
+            int round=2;
+            DwmSetWindowAttribute(h,33,&round,sizeof(round));
+            applySurface();
+            directory.start(h);icons.start(h);
+            navigate(path,false);return 0;
+        }
+        case DesktopOrderChanged:
+            if(board) board->checkDesktop();
+            return 0;
+        case WM_TIMER:
+            if(wp==DesktopFallbackTimer && board) board->checkDesktop();
+            if(rootPanel()->activeMenu) return 0;
+            if(wp==HoverTimer) openChild();
+            if(wp==LeaveTimer) checkPointer();
+            return 0;
+        case OpenFlyoutItem:
+            if(!pendingOpen.name.empty()) {
+                Entry item=std::exchange(pendingOpen,Entry{});
+                execute(Open,std::move(item.name),item.dir);
+            }
+            return 0;
+        case AddRequest: execute(AddWidget);return 0;
+        case TitleEdited:
+            if(titleEdit && reinterpret_cast<HWND>(lp)==titleEdit) finishTitle(wp!=0);
+            return 0;
+        case WM_CTLCOLOREDIT: {
+            HDC dc=reinterpret_cast<HDC>(wp);
+            SetTextColor(dc,colors().text);SetBkColor(dc,colors().base);
+            SetDCBrushColor(dc,colors().base);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
+        case WM_WINDOWPOSCHANGING:
+            if(mode==Desktop) {
+                // Activation must keep the widget where it is. After Win+D
+                // HWND_BOTTOM can be underneath Explorer's desktop itself.
+                auto pos=reinterpret_cast<WINDOWPOS*>(lp);
+                pos->flags|=SWP_NOZORDER;
+            }
+            break;
+        case WM_SYSCOMMAND:
+            if(pinned && ((wp&0xfff0)==SC_MOVE || (wp&0xfff0)==SC_SIZE || (wp&0xfff0)==SC_MAXIMIZE)) return 0;
+            if(mode==Desktop && ((wp&0xfff0)==SC_MINIMIZE || (wp&0xfff0)==SC_MAXIMIZE))return 0;
+            break;
+        case WM_SIZE:
+            if(wp!=SIZE_MINIMIZED) {width=LOWORD(lp);height=HIWORD(lp);setScroll(scroll);}
+            return 0;
+        case WM_DPICHANGED: {
+            dpi=HIWORD(wp);fonts();
+            RECT r=*(RECT*)lp;
+            SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+            paintAgain();return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            if(owner) break;
+            auto info=(MINMAXINFO*)lp;
+            info->ptMinTrackSize={u(MinWidth),u(MinHeight)};return 0;
+        }
+        case WM_NCCALCSIZE:return 0;
+        case WM_NCACTIVATE:return TRUE;
+        case WM_NCHITTEST: {
+            if(pinned || owner) return HTCLIENT;
+            ScreenToClient(h,&p);
+            bool l=p.x<u(5),r=p.x>=width-u(5),t=p.y<u(5),b=p.y>=height-u(5);
+            if(p.x>=width-u(16)&&p.y>=height-u(16))return HTBOTTOMRIGHT;
+            if(t)return l?HTTOPLEFT:r?HTTOPRIGHT:HTTOP;
+            if(b)return l?HTBOTTOMLEFT:r?HTBOTTOMRIGHT:HTBOTTOM;
+            if(l||r)return l?HTLEFT:HTRIGHT;
+            if(p.y<top()&&control(p)<0&&!onTitle(p))return HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_ENTERSIZEMOVE:
+            closeChild();
+            moving=false;
+            GetWindowRect(h,&moveOrigin);
+            return 0;
+        case WM_MOVING:
+            moving=true;
+            previewMove(*reinterpret_cast<RECT*>(lp));
+            break;
+        case WM_SIZING:
+            if(!freeMove()) {
+                snap(*reinterpret_cast<RECT*>(lp),wp);
+                return TRUE;
+            }
+            break;
+        case WM_EXITSIZEMOVE:finishMove();save();return 0;
+        case WM_DWMCOMPOSITIONCHANGED:
+            applySurface();paintAgain();return 0;
+        case WM_ERASEBKGND:return 1;
+        case WM_PRINTCLIENT:renderWindow((HDC)wp,false);return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};HDC dc=BeginPaint(h,&ps);
+            renderWindow(dc,true);
+            EndPaint(h,&ps);return 0;
+        }
+        case Updated:
+            if(!rootPanel()->activeMenu) update();
+            return 0;
+        case Icons:paintAgain();return 0;
+        case WM_LBUTTONDOWN: {
+            closeChild();
+            if(owner && !(limit() && p.x>=width-u(14) && p.y>=top() && p.y<bottom())) {
+                chooseChild(p);return 0;
+            }
+            if(!owner) SetFocus(h);
+            if(onTitle(p)) {
+                // Decide on release or after a small movement: rename or drag.
+                titlePress=true;pressPoint=p;SetCapture(h);
+                return 0;
+            }
+            int id=control(p);
+            if(id==Menu){POINT pt{width-u(44),u(44)};ClientToScreen(h,&pt);popup(pt,false);}
+            else if(id>0)execute(id);
+            else if(limit() && p.x>=width-u(14) && p.y>=top() && p.y<bottom()) {
+                RECT r=thumb();
+                if(p.y>=r.top && p.y<r.bottom) {dragScroll=true;grab=p.y-r.top;SetCapture(h);}
+                else setScroll(scroll+(p.y<r.top?-view():view()));
+            } else {sel=hit(p);paintAgain();}
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK:
+            if(!owner && hit(p)>=0 && sel==hit(p))execute(Open);
+            return 0;
+        case WM_SETCURSOR: {
+            POINT cursor{};
+            GetCursorPos(&cursor);ScreenToClient(h,&cursor);
+            if(LOWORD(lp)==HTCLIENT && onTitle(cursor)) {SetCursor(LoadCursorW(nullptr,IDC_IBEAM));return TRUE;}
+            break;
+        }
+        case WM_LBUTTONUP:
+            if(titlePress) {titlePress=false;ReleaseCapture();editTitle();return 0;}
+            if(dragScroll){dragScroll=false;ReleaseCapture();}return 0;
+        case WM_CAPTURECHANGED:dragScroll=titlePress=false;return 0;
+        case WM_MOUSEMOVE: {
+            if(titlePress) {
+                if(std::abs(p.x-pressPoint.x)<=GetSystemMetrics(SM_CXDRAG) &&
+                   std::abs(p.y-pressPoint.y)<=GetSystemMetrics(SM_CYDRAG)) return 0;
+                titlePress=false;ReleaseCapture();
+                if(pinned) return 0;
+                POINT start=pressPoint;
+                ClientToScreen(h,&start);
+                SendMessageW(h,WM_NCLBUTTONDOWN,HTCAPTION,MAKELPARAM(start.x,start.y));
+                return 0;
+            }
+            if(dragScroll) {
+                RECT r=thumb();
+                setScroll(MulDiv(p.y-top()-grab,limit(),std::max(1,view()-int(r.bottom-r.top))));return 0;
+            }
+            if(!tracking) {
+                TRACKMOUSEEVENT ev{sizeof ev,TME_LEAVE,h,0};TrackMouseEvent(&ev);tracking=true;
+            }
+            int item=hit(p),btn=control(p);
+            if(item!=hover) {
+                leaveSince=0;
+                KillTimer(h,HoverTimer);
+                if(item>=0 && model.files[item].dir && item!=expanded && !(wp&MK_LBUTTON))
+                    SetTimer(h,HoverTimer,owner?300:400,nullptr);
+            }
+            if(hover!=item||button!=btn){hover=item;button=btn;paintAgain();}
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            KillTimer(h,HoverTimer);
+            tracking=false;hover=button=-1;paintAgain();return 0;
+        case WM_MOUSEWHEEL:
+            if(rootPanel()->activeMenu) return 0;
+            if(!owner && (GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)) {
+                int step=GET_WHEEL_DELTA_WPARAM(wp)>0?1:-1;
+                execute(SizeMenu+std::clamp(sizeIndex()+step,0,LastSize));
+                return 0;
+            }
+            setScroll(scroll-MulDiv(GET_WHEEL_DELTA_WPARAM(wp),row()*(compact?3:1),WHEEL_DELTA));return 0;
+        case ShowShellMenu:showShellMenu(p);return 0;
+        case WM_CONTEXTMENU: {
+            if(owner) {requestShellMenu(p);return 0;}
+            if(p.x==-1 && p.y==-1) {p={u(32),u(54)};ClientToScreen(h,&p);popup(p,sel>=0);}
+            else {POINT local=p;ScreenToClient(h,&local);sel=hit(local);paintAgain();popup(p,sel>=0);}
+            return 0;
+        }
+        case WM_SYSKEYDOWN:
+            if(wp==VK_UP){execute(Up);return 0;}
+            if(wp==VK_LEFT){execute(Back);return 0;}break;
+        case WM_KEYDOWN: {
+            if(GetKeyState(VK_CONTROL)&0x8000) {
+                if(wp=='N')execute(AddWidget);
+                if(wp==VK_OEM_COMMA)execute(Settings);
+                if(wp=='O')execute(Choose);
+                if(wp=='E')execute(Explorer);
+                if(wp=='C')execute(Copy);
+                return 0;
+            }
+            switch(wp) {
+            case VK_F5:execute(Refresh);break;
+            case VK_F2:execute(Rename);break;
+            case VK_RETURN:execute(Open);break;
+            case VK_BACK:execute(Back);break;
+            case VK_ESCAPE:closeChild();sel=-1;paintAgain();break;
+            case VK_LEFT:focus(sel-1);break;
+            case VK_RIGHT:focus(sel+1);break;
+            case VK_UP:focus(sel-cols());break;
+            case VK_DOWN:focus(sel<0?0:sel+cols());break;
+            case VK_HOME:focus(0);break;
+            case VK_END:focus(count()-1);break;
+            case VK_PRIOR:focus(sel-std::max(1,view()/row())*cols());break;
+            case VK_NEXT:focus(sel+std::max(1,view()/row())*cols());break;
+            }
+            return 0;
+        }
+        case Tray:
+            if(lp==WM_RBUTTONUP||lp==WM_LBUTTONUP) {
+                POINT pt;GetCursorPos(&pt);
+                if(IsIconic(h)||!IsWindowVisible(h)) ShowWindow(h,SW_SHOWNOACTIVATE);
+                popup(pt,false);
+            }
+            return 0;
+        case WM_QUERYENDSESSION:save();return TRUE;
+        case WM_CLOSE:
+            if(owner) {ShowWindow(h,SW_HIDE);return 0;}
+            if(board) PostQuitMessage(0);
+            else DestroyWindow(h);
+            return 0;
+        case WM_DESTROY:
+            titleEdit=nullptr;
+            closeChild();
+            KillTimer(h,DesktopFallbackTimer);
+            if(trayAdded)Shell_NotifyIconW(NIM_DELETE,&nid);
+            return 0;
+        }
+        return DefWindowProcW(h,msg,wp,lp);
+    }
+    static LRESULT CALLBACK proc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
+        auto self=(Panel*)GetWindowLongPtrW(window,GWLP_USERDATA);
+        if(msg==WM_NCCREATE) {
+            self=(Panel*)((CREATESTRUCTW*)lp)->lpCreateParams;self->h=window;
+            SetWindowLongPtrW(window,GWLP_USERDATA,(LONG_PTR)self);
+        }
+        return self?self->handle(msg,wp,lp):DefWindowProcW(window,msg,wp,lp);
+    }
+};
+
+#include "settings.h"
+
+wstring sectionName(size_t index) {
+    return index==0?L"Panel":L"Panel"+std::to_wstring(index+1);
+}
+
+bool Board::create(const wstring& folder,bool restore,HWND source) {
+    auto widget=std::make_unique<Panel>();
+    Panel& p=*widget;
+    p.board=this;
+    p.temporary=temporary;
+    p.section=sectionName(widgets.size());
+    p.path=folder;
+    if(restore) p.load();
+    else if(source) {
+        for(const auto& existing:widgets)
+            if(existing->h==source) p.inheritLook(*existing);
+    }
+    if(p.path.empty()) return false;
+    p.dpi=GetDpiForSystem();
+    RECT work{};
+    auto monitor=MonitorFromWindow(source,MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{sizeof info};
+    if(GetMonitorInfoW(monitor,&info)) work=info.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    int gap=p.u(WidgetGap);
+    int w=p.u(464),ht=p.u(373);
+    int x=work.right-w-gap,y=work.top+gap;
+    if(restore) {
+        w=std::max(p.u(MinWidth),p.get(L"W",w));
+        ht=std::max(p.u(MinHeight),p.get(L"H",ht));
+        x=p.get(L"X",work.right-w-gap);y=p.get(L"Y",work.top+gap);
+        RECT area{x,y,x+w,y+ht};
+        if(GetMonitorInfoW(MonitorFromRect(&area,MONITOR_DEFAULTTONEAREST),&info)) work=info.rcWork;
+    } else {
+        // Try the same alignment lines used for dragging, including rows
+        // and columns that the user has positioned away from the margins.
+        vector<RECT> occupied;
+        vector<int> columns{x},rows{y};
+        for(auto& existing:widgets) {
+            RECT r{},intersection{};
+            if(IsIconic(existing->h) || !GetWindowRect(existing->h,&r) ||
+               !IntersectRect(&intersection,&r,&work)) continue;
+            columns.insert(columns.end(),{int(r.left),int(r.right)-w,int(r.left)-gap-w,int(r.right)+gap});
+            rows.insert(rows.end(),{int(r.top),int(r.bottom)-ht,int(r.top)-gap-ht,int(r.bottom)+gap});
+            InflateRect(&r,gap,gap);
+            occupied.push_back(r);
+        }
+        std::sort(columns.rbegin(),columns.rend());
+        std::sort(rows.begin(),rows.end());
+        bool found=false;
+        for(int top:rows) {
+            if(top<work.top || top+ht>work.bottom) continue;
+            for(int left:columns) {
+                if(left<work.left || left+w>work.right) continue;
+                RECT candidate{left,top,left+w,top+ht},overlap{};
+                if(std::none_of(occupied.begin(),occupied.end(),[&](const RECT& r) {
+                    return IntersectRect(&overlap,&candidate,&r)!=FALSE;
+                })) {
+                    x=left;y=top;found=true;break;
+                }
+            }
+            if(found) break;
+        }
+        if(!found) {
+            int offset=p.u(36)*int(widgets.size()%8);
+            x-=offset;y+=offset;
+        }
+    }
+    w=std::min(w,int(work.right-work.left));ht=std::min(ht,int(work.bottom-work.top));
+    x=std::clamp(x,int(work.left),int(work.right)-w);y=std::clamp(y,int(work.top),int(work.bottom)-ht);
+    if(!CreateWindowExW(WS_EX_TOOLWINDOW,ClassName,AppName,WS_POPUP|WS_THICKFRAME,
+        x,y,w,ht,nullptr,nullptr,GetModuleHandleW(nullptr),&p)) return false;
+    widgets.push_back(std::move(widget));
+    p.position();
+    if(!hidden) ShowWindow(p.h,SW_SHOWNOACTIVATE);
+    return true;
+}
+
+void Board::saveLayout() {
+    if(ini.empty()) return;
+    for(size_t i=0;i<widgets.size();++i) {
+        widgets[i]->section=sectionName(i);
+        widgets[i]->save();
+    }
+    WritePrivateProfileStringW(L"Board",L"Count",std::to_wstring(widgets.size()).c_str(),ini.c_str());
+}
+
+void Board::remove(Panel* panel) {
+    if(widgets.size()<=1) return;
+    auto it=std::find_if(widgets.begin(),widgets.end(),[&](const auto& p){return p.get()==panel;});
+    if(it==widgets.end()) return;
+    bool primary=it==widgets.begin();
+    DestroyWindow(panel->h);
+    // Keep the window procedure's object alive until its message returns.
+    retired.push_back(std::move(*it));
+    widgets.erase(it);
+    if(primary) attachPrimary();
+    saveLayout();
+    if(!ini.empty()) WritePrivateProfileStringW(sectionName(widgets.size()).c_str(),nullptr,nullptr,ini.c_str());
+}
+
+void Board::attachPrimary() {
+    if(hidden) return;
+    widgets.front()->addTray();
+    eventTarget=widgets.front()->h;
+    if(!orderHook) SetTimer(eventTarget,DesktopFallbackTimer,50,nullptr);
+}
+
+void Board::checkDesktop() {
+    if(hidden) return;
+    for(auto& widget:widgets) {
+        if(widget->mode==Desktop && (IsIconic(widget->h) || !IsWindowVisible(widget->h)))
+            ShowWindow(widget->h,SW_SHOWNOACTIVATE);
+    }
+    HWND list=desktopIcons();
+    HWND desktop=list?GetAncestor(list,GA_ROOT):GetShellWindow();
+    if(!desktop) return;
+    // Explorer raises the wallpaper on Win+D. Collect only the widgets it
+    // covered, in their existing order, and move the whole group in one frame.
+    vector<Panel*> covered;
+    for(HWND below=GetWindow(desktop,GW_HWNDNEXT);below;below=GetWindow(below,GW_HWNDNEXT)) {
+        for(auto& widget:widgets) {
+            if(widget->h==below && widget->mode==Desktop) covered.push_back(widget.get());
+        }
+    }
+    if(covered.empty()) return;
+    HWND anchor=GetWindow(desktop,GW_HWNDPREV);
+    if(anchor && (GetWindowLongPtrW(anchor,GWL_EXSTYLE)&WS_EX_TOPMOST)) anchor=HWND_TOP;
+    HWND after=anchor;
+    HDWP batch=BeginDeferWindowPos(int(covered.size()));
+    for(Panel* widget:covered) {
+        if(!batch) break;
+        batch=DeferWindowPos(batch,widget->h,after,0,0,0,0,
+            SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOSENDCHANGING);
+        after=widget->h;
+    }
+    if(batch && EndDeferWindowPos(batch)) return;
+    for(Panel* widget:covered) {
+        widget->placeAfter(anchor);
+        anchor=widget->h;
+    }
+}
+
+int Board::run(HINSTANCE instance,int show,int argc,LPWSTR* argv) {
+    WNDCLASSW wc{};
+    wc.style=CS_DBLCLKS;wc.hInstance=instance;wc.lpfnWndProc=Panel::proc;wc.lpszClassName=ClassName;
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+    if(!RegisterClassW(&wc))return 1;
+    temporary=argv && argc>=2;
+    selectLanguage(savedLanguage(join(known(FOLDERID_LocalAppData),L"WinFolderView\\panel.ini")));
+    hidden=temporary && show==SW_HIDE;
+    HANDLE single=nullptr;
+    if(temporary) {
+        for(int i=1;i<argc;++i) {
+            wchar_t full[32768]{};
+            DWORD len=GetFullPathNameW(argv[i],32768,full,nullptr);
+            if(!len || len>=32768) continue;
+            wstring path=full;
+            if(!PathIsRootW(full) && path.back()==L'\\') path.pop_back();
+            create(path);
+        }
+    } else {
+        single=CreateMutexW(nullptr,FALSE,L"Local\\WinFolderView.Board");
+        if(single && GetLastError()==ERROR_ALREADY_EXISTS) {
+            HWND existing=FindWindowW(ClassName,AppName);
+            if(existing) PostMessageW(existing,AddRequest,0,0);
+            CloseHandle(single);
+            return 0;
+        }
+        // Under its old name the program would overwrite the same widgets on
+        // the desktop, and its settings are only complete after it exits.
+        if(HANDLE previous=OpenMutexW(SYNCHRONIZE,FALSE,L"Local\\KlasorPano.Board")) {
+            CloseHandle(previous);
+            MessageBoxW(nullptr,L"Klasör Pano’nun eski sürümü hâlâ açık.\n\n"
+                L"Önce üç nokta menüsünden “Tüm widget’ları kapat”ı seçin, sonra WinFolderView’i yeniden açın.",
+                AppName,MB_ICONINFORMATION|MB_SETFOREGROUND);
+            if(single) CloseHandle(single);
+            return 0;
+        }
+        auto dir=known(FOLDERID_LocalAppData);
+        if(!dir.empty()) {
+            const wstring previous=join(dir,L"KlasorPano\\panel.ini");
+            dir=join(dir,L"WinFolderView");
+            CreateDirectoryW(dir.c_str(),nullptr);
+            ini=join(dir,L"panel.ini");
+            importSettings(previous,ini);
+            Startup::importPrevious();
+            HANDLE f=CreateFileW(ini.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(f!=INVALID_HANDLE_VALUE) {
+                WORD bom=0xfeff;DWORD written;
+                WriteFile(f,&bom,2,&written,nullptr);CloseHandle(f);
+            }
+        }
+        loadGeneral();
+        int count=ini.empty()?1:int(GetPrivateProfileIntW(L"Board",L"Count",1,ini.c_str()));
+        for(int i=0;i<std::max(1,count);++i) {
+            if(!create(L"",true)) break;
+        }
+    }
+    if(widgets.empty()) {
+        if(single) CloseHandle(single);
+        return 2;
+    }
+    if(!hidden) {
+        orderHook=SetWinEventHook(EVENT_OBJECT_REORDER,EVENT_OBJECT_REORDER,nullptr,onReorder,
+                                  0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+        attachPrimary();
+        checkDesktop();
+    }
+    if(!hidden && hideIcons && !applyDesktopIcons())
+        notify(widgets.front()->h,Text::GuardFailed,AppName);
+    MSG msg{};
+    while(GetMessageW(&msg,nullptr,0,0)>0) {
+        if(!settings || !settings->h || !IsDialogMessageW(settings->h,&msg)) {
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        retired.clear();
+    }
+    eventTarget=nullptr;
+    if(orderHook) UnhookWinEvent(orderHook);
+    saveLayout();
+    settings.reset();
+    if(guardStop) {CloseHandle(guardStop);guardStop=nullptr;}
+    for(auto& widget:widgets) DestroyWindow(widget->h);
+    widgets.clear();
+    if(single) CloseHandle(single);
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
+    int argc=0;
+    LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(argv && argc==3 && !wcscmp(argv[1],L"--desktop-icons-guard")) {
+        DWORD pid=wcstoul(argv[2],nullptr,10);
+        LocalFree(argv);
+        return pid?guardDesktopIcons(pid):1;
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HRESULT hr=OleInitialize(nullptr);
+    INITCOMMONCONTROLSEX cc{sizeof cc,ICC_STANDARD_CLASSES};InitCommonControlsEx(&cc);
+    int result=Board{}.run(instance,show,argc,argv);
+    LocalFree(argv);
+    if(SUCCEEDED(hr))OleUninitialize();
+    return result;
+}
+

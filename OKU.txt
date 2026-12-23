@@ -1,0 +1,125 @@
+WINFOLDERVIEW   /   Windows x64
+
+KULLANIM
+
+ZIP dosyasını bir klasöre çıkarın ve WinFolderView.exe dosyasını çalıştırın.
+Kurulum ve yönetici yetkisi gerekmez. Uygulama dijital olarak imzalanmamıştır.
+
+Uygulama açıkken Windows masaüstü simgelerini gizler (Ayarlar’dan kapatılabilir). Duvar kâğıdı ve görev
+çubuğu görünür kalır. Çıkışta simgeler önceki görünürlük durumuna döner.
+İlk widget kişisel Masaüstü klasörünü veya önceki sürümde kayıtlı klasörü
+gösterir. Masaüstü modunda widget’lar diğer uygulamaların arkasında kalır.
+
+• Üç nokta menüsünden “Klasör widget’ı ekle”yi seçin veya Ctrl+N’ye basın. Ctrl tuşunu basılı tutarak aynı
+  dizindeki birkaç klasörü birlikte seçebilirsiniz. Her biri ayrı açılır.
+• Widget’ı başlığından sürükleyin. Boyutunu kenarlarından değiştirin.
+  Sürüklerken ince çerçeve, widget’ı bıraktığınızda yerleşeceği konumu gösterir.
+  Yan yana veya alt alta iki widget arasında varsayılan boşluk 16 pikseldir.
+  Bir sırayı uzatırken mevcut aralığa, iki widget arasına yerleştirirken eşit
+  boşluklara yakın bırakın. Serbest yerleştirmek için bırakırken Shift tuşunu
+  basılı tutun. Boyut değiştirirken sürüklediğiniz kenar hizalanır.
+• Üç nokta menüsünden “Bu widget’ın klasörünü değiştir” seçeneğini kullanın.
+• Başlığı değiştirmek için üzerine tıklayın veya F2’ye basın. Enter
+  kaydeder, Esc vazgeçer. Verdiğiniz başlık klasör değişse de kalır; klasörün
+  kendisi yeniden adlandırılmaz. Kutuyu boş bırakınca klasör adı geri gelir.
+• Birden çok widget varken “Bu widget’ı kaldır” seçeneği yalnızca ilgili
+  widget’ı kapatır. Klasör ve içindeki dosyalar diskte kalır.
+
+• Klasörün içine girmek veya dosyayı açmak için çift tıklayın.
+• Alt klasörleri ve dosyaları görmek için fareyi bir klasörün üzerinde kısa
+  süre tutun. Listede başka bir klasörün üzerinde bekleyerek ilerleyin.
+  Başlığa veya klasör adına tıklayarak o konumu widget’ta açın. Dosyaya
+  tek tıkladığınızda dosya varsayılan uygulamasında açılır.
+  Açılır listenin her seviyesinde bir dosya veya klasöre sağ tıklayarak
+  Windows’un klasik bağlam menüsünü açabilirsiniz.
+• Üç nokta menüsünden “Simge boyutu”nu seçin veya Ctrl tuşunu basılı tutup
+  fare tekerleğini çevirin. Izgara ve liste boyutları ayrı kaydedilir.
+• Üç nokta menüsünde “Tema” ile Klasik, Fluent · Mika, Fluent · Akrilik,
+  Liquid Glass veya Glassmorphism seçin. Her widget kendi temasını kaydeder.
+  Açılır listeler ve buradan eklediğiniz yeni widget’lar bu temayı kullanır.
+  İlk tema Mika’dır. Saydamlık görünümü Windows ayarlarına göre değişir.
+• Üç nokta menüsünde “Şeffaflık” ile arka planı %0 (opak) ile %100 (tam
+  şeffaf) arasında ayarlayın. “Bulanıklık (blur)” arkadaki görüntüyü
+  bulanıklaştırır veya net bırakır. “Tema varsayılanı” ikisini de sıfırlar.
+  Yazılar okunaklı kalsın diye arkalarına yumuşak bir gölge eklenir. Her widget kendi ayarını kaydeder.
+• “Widget’ı sabitle” ile konumu ve boyutu kilitleyin. Yeniden taşımak için
+  aynı menüden “Sabitlemeyi kaldır”ı seçin.
+• Geri dönmek için soldaki oka veya Backspace tuşuna basın.
+• Liste ve ızgara arasında geçmek için üç noktanın solundaki düğmeyi kullanın.
+• Ana widget’ta bir öğeye sağ tıklayarak yolunu kopyalayabilir veya
+  Gezgin’de gösterebilirsiniz.
+• Çıkmak için üç nokta menüsünden veya bildirim alanındaki klasör simgesinden
+  “Tüm widget’ları kapat” seçeneğini kullanın.
+
+KISAYOLLAR
+
+Ctrl+N      Yeni klasör widget’ları ekle
+Ctrl+O      Bu widget’ın klasörünü değiştir
+F2          Widget başlığını değiştir
+Ctrl+,      Ayarlar
+Ctrl+E      Mevcut klasörü Dosya Gezgini’nde aç
+Alt+↑       Üst klasöre çık
+Backspace   Geri dön
+F5          Yenile
+Yön tuşları, Home, End, Page Up ve Page Down ile seçim yapın.
+Enter       Seçili öğeyi aç
+Ctrl+C      Seçili öğenin tam yolunu kopyala
+Alt+F4      Tüm widget’ları kapat ve çık
+
+AYARLAR
+
+Her widget’ın boyutu, konumu, görünümü ve son klasör bilgisi
+%LOCALAPPDATA%\WinFolderView\panel.ini içinde saklanır. Sıfırlamak için uygulamayı
+kapatıp bu dosyayı yeniden adlandırın.
+
+Üç nokta menüsündeki “Ayarlar” ekranında Windows açılışında çalıştırma,
+masaüstü simgelerini gizleme, üzerinde bekleyince açılan listeler ve hizalama
+seçenekleri, dil seçimi ve sürüm bilgisi bulunur. Açılışta çalıştırma başlangıçta
+kapalıdır. Açtıktan sonra WinFolderView.exe’yi taşırsanız yeniden etkinleştirin.
+
+Komut satırından verdiğiniz her klasör yolu için geçici bir widget açılır.
+Örnek komut
+WinFolderView.exe "C:\Windows" "C:\Users"
+Geçici widget’lar ayar kaydetmez ve bildirim alanına simge eklemez.
+
+DİLLER
+
+Türkçe, İngilizce, Çince (basitleştirilmiş), Hintçe, İspanyolca, Arapça,
+Fransızca, Bengalce, Portekizce, Endonezce ve Urduca. Dili Ayarlar ekranından
+seçin. “Windows dili” seçiliyken Windows’un görüntüleme dili kullanılır, bu dil
+listede yoksa İngilizce açılır.
+
+ESKİ ADDAN GEÇİŞ
+
+Programın önceki adı Klasör Pano’dur. İlk açılışta eski ayarlar ve açılışta
+çalıştırma seçeneği aktarılır. Eski ayar dosyası
+%LOCALAPPDATA%\KlasorPano içinde yedek olarak kalır.
+
+KAPSAM
+
+Masaüstü modu Windows Gezgini ile birlikte çalışır. Simgeleri geri getirmek
+için WinFolderView.exe ikinci bir yardımcı işlem olarak da çalışır. Win+D ve
+sanal masaüstü geçişlerinde davranış Windows sürümüne göre değişebilir.
+Kişisel Masaüstü klasörü, ortak masaüstünü ve sanal sistem simgelerini içermez.
+Gizli ve sistem öğeleri gösterilmez. Küçük resim yerine sistem simgeleri
+kullanılır. Dosya silme, taşıma ve sürükleyip bırakma bu sürümde yoktur.
+
+Her widget açık klasörün doğrudan altındaki değişiklikleri izler.
+Sarı durum göstergesi izleme veya erişim sorununu bildirir. Klasör taşınırsa
+yeniden seçin. Ağ sürücülerinde güncelleme gecikebilir. Gerekirse F5 kullanın.
+
+KAYNAK KODU VE TESTLER
+
+Kaynak klasöründe C++17 kodu ve derleme komutu bulunur. Yeniden derlemek
+için Visual Studio 2022 C++ Build Tools (x64) ve Windows SDK gerekir.
+Kaynak klasöründe build.cmd çalıştırın. Çıktı bin\WinFolderView.exe dosyasıdır.
+build.cmd test komutu ayrıca geçici bir klasörde testleri çalıştırır ve
+bin içine örnek ızgara ve liste görünümlerini BMP olarak yazar.
+
+SÜRÜM NUMARASI
+
+Sürüm Kaynak\version.h içindedir ve her git commit’inde son hanesi bir artar.
+Bunun için depoda bir kez şu komutu çalıştırın
+git config core.hooksPath .githooks
+Numarayı elle değiştirdiyseniz (örneğin 1.3.0) olduğu gibi kullanılır.
+Programda yeni numarayı görmek için yeniden derleyin.
