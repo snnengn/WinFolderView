@@ -14,6 +14,7 @@ WinFolderView, dağınık masaüstü simgelerinin yerine widget'lar koyar. Her w
 - Masaüstünden ayrılmadan dosyalara göz atın ve açın. Klasördeki değişiklikler kendiliğinden görünür.
 - İçine bakmak için fareyi bir alt klasörün üzerinde bekletin.
 - Simge ızgarası veya kompakt liste, 16–96 piksel arası simgeler.
+- `Ctrl`, `Shift`, `Ctrl+A` veya seçim çerçevesiyle birden çok öğe seçin; birlikte sürükleyin, açın veya sağ tıklayın.
 - Dosyaları Gezgin'deki gibi içeri ve dışarı sürükleyin veya bir alt klasörün üzerine bırakın.
 - Bir dosyaya sağ tıklayınca Windows'un klasik menüsü açılır.
 
@@ -59,6 +60,7 @@ Ayrıntılı kullanım için [OKU.txt](OKU.txt) dosyasına bakın.
 | `F2` | Başlığı veya alt yazıyı değiştir |
 | `Ctrl+L` | Widget'ı sabitle veya çöz |
 | `Ctrl+Shift+L` | Tüm widget'ları sabitle veya çöz |
+| `Ctrl+A` | Tümünü seç |
 | `Ctrl+E` | Klasörü Dosya Gezgini'nde aç |
 | `Ctrl` + fare tekerleği | Simge boyutunu değiştir |
 | Bırakırken `Shift` | Widget'ı hizalamadan yerleştir |
@@ -68,7 +70,7 @@ Ayrıntılı kullanım için [OKU.txt](OKU.txt) dosyasına bakın.
 ## Bilmeniz gerekenler
 
 - Bırakılan dosya aynı sürücüde taşınır, başka sürücüye kopyalanır. Kopyalamak için `Ctrl`, taşımak için `Shift` tuşunu basılı tutun.
-- Aynı anda tek bir öğe seçilip sürüklenebilir. Gizli dosyalar ve sistem dosyaları gösterilmez.
+- Çoklu seçim widget'ın kendisinde çalışır, fareyle üzerine gelince açılan listelerde çalışmaz. Gizli dosyalar ve sistem dosyaları gösterilmez.
 - Fotoğraflar kopyalanmaz. Dosyayı taşırsanız yeniden seçin.
 - Bir not widget'ını kaldırmak yazısını siler. Klasör veya fotoğraf widget'ını kaldırmak dosyalarınıza dokunmaz.
 - Ayarlar ve notlar `%LOCALAPPDATA%\WinFolderView\panel.ini` dosyasında saklanır.

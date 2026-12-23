@@ -15,6 +15,7 @@ WinFolderView replaces the clutter of desktop icons with widgets. Each one shows
 - Rest the pointer on a subfolder to look inside it.
 - Icon grid or compact list, with icons from 16 to 96 px.
 - Drag files in and out, just like in File Explorer, or drop them on a subfolder.
+- Select several items with `Ctrl`, `Shift`, `Ctrl+A` or a selection rectangle, then drag, open or right-click them together.
 - Right-click a file for the classic Windows menu.
 
 **Sticky notes**
@@ -57,6 +58,7 @@ While the program runs, it hides the regular desktop icons. They come back when 
 | `F2` | Change the title or caption |
 | `Ctrl+L` | Lock or unlock the widget |
 | `Ctrl+Shift+L` | Lock or unlock all widgets |
+| `Ctrl+A` | Select all items |
 | `Ctrl+E` | Open the folder in File Explorer |
 | `Ctrl` + mouse wheel | Change the icon size |
 | `Shift` while dropping | Place a widget without aligning it |
@@ -66,7 +68,7 @@ While the program runs, it hides the regular desktop icons. They come back when 
 ## Good to know
 
 - Dropping a file moves it within the same drive and copies it to another one. Hold `Ctrl` to copy or `Shift` to move.
-- One item can be selected and dragged at a time. Hidden and system files are not shown.
+- Selecting several items works in the widget itself, not in the lists that open on hover. Hidden and system files are not shown.
 - Photos are not copied. If you move the file, choose it again.
 - Removing a note widget deletes its text. Removing a folder or photo widget leaves your files alone.
 - Settings and notes are stored in `%LOCALAPPDATA%\WinFolderView\panel.ini`.

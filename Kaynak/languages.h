@@ -111,6 +111,9 @@ enum class Text {
     LockEditing,
     PinAll,
     UnpinAll,
+    SelectAll,
+    SelectedCount,
+    OpenMany,
     Count
 };
 
@@ -1232,6 +1235,45 @@ constexpr const wchar_t* translations[int(Text::Count)][LanguageCount]={
         L"Desbloquear todos os widgets",
         L"Buka kunci semua widget",
         L"تمام ویجیٹس ان لاک کریں"
+    },
+    { // SelectAll
+        L"Tümünü seç",
+        L"Select all",
+        L"全选",
+        L"सभी चुनें",
+        L"Seleccionar todo",
+        L"تحديد الكل",
+        L"Tout sélectionner",
+        L"সব নির্বাচন করুন",
+        L"Selecionar tudo",
+        L"Pilih semua",
+        L"سب منتخب کریں"
+    },
+    { // SelectedCount
+        L"{} seçili",
+        L"{} selected",
+        L"已选择 {} 项",
+        L"{} चुने गए",
+        L"{} seleccionados",
+        L"المحدد: {}",
+        L"{} sélectionnés",
+        L"{}টি নির্বাচিত",
+        L"{} selecionados",
+        L"{} dipilih",
+        L"{} منتخب"
+    },
+    { // OpenMany
+        L"{} öğe birden açılsın mı?",
+        L"Open {} items at once?",
+        L"要同时打开 {} 个项目吗？",
+        L"क्या {} आइटम एक साथ खोलें?",
+        L"¿Abrir {} elementos a la vez?",
+        L"هل تريد فتح {} من العناصر دفعة واحدة؟",
+        L"Ouvrir {} éléments à la fois ?",
+        L"একসঙ্গে {}টি আইটেম খুলবেন?",
+        L"Abrir {} itens de uma vez?",
+        L"Buka {} item sekaligus?",
+        L"کیا {} آئٹمز ایک ساتھ کھولیں؟"
     }
 };
 

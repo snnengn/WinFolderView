@@ -13,7 +13,9 @@
 #include <string>
 #include <thread>
 #include <mutex>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <utility>
 #include <cwctype>
@@ -29,9 +31,10 @@ using std::wstring;
 using std::vector;
 constexpr UINT Updated=WM_APP+1, Tray=WM_APP+2, Icons=WM_APP+3;
 constexpr UINT AddRequest=WM_APP+4, DesktopOrderChanged=WM_APP+5;
-constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4;
+constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4, BandTimer=5;
 constexpr UINT OpenFlyoutItem=WM_APP+6, ShowShellMenu=WM_APP+7;
 constexpr UINT TitleEdited=WM_APP+8, PhotoReady=WM_APP+9;
+constexpr size_t OpenWithoutAsking=15; // the same limit as File Explorer
 constexpr int IconSizes[]={16,24,32,48,64,96};
 constexpr int LastSize=int(std::size(IconSizes))-1;
 constexpr int WidgetGap=16, AlignDistance=12, SpacingDistance=32, FineMove=5;
@@ -44,7 +47,7 @@ constexpr wchar_t AppName[]=L"WinFolderView";
 enum Command { Choose=101, Explorer, Refresh, Grid, List, Desktop, Floating, Top, Quit, 
                Open, Reveal, Copy, Up, Menu, Views, Back, AddWidget, RemoveWidget,
                Pin, Rename, Settings, AddNote, AddPhoto, Tilted,
-               PinPosition, PinSize, LockEditing, PinAll, SizeMenu=200, ThemeMenu=300,
+               PinPosition, PinSize, LockEditing, PinAll, SelectAll, SizeMenu=200, ThemeMenu=300,
                ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn, NoteColorMenu=600 };
 struct Entry { wstring name; bool dir; };
 struct Result {
@@ -444,7 +447,27 @@ struct SnapAxis {
     }
 };
 
-// Explorer supplies the verbs, submenus and custom-drawn items for this file.
+// One shell object (menu or drag data) for files that share a folder. Files
+// that have disappeared in the meantime are left out.
+template<class T>
+Microsoft::WRL::ComPtr<T> shellItemObject(HWND window,const vector<wstring>& paths) {
+    Microsoft::WRL::ComPtr<T> result;
+    Microsoft::WRL::ComPtr<IShellFolder> folder;
+    vector<PIDLIST_ABSOLUTE> ids;
+    vector<PCUITEMID_CHILD> items;
+    for(const auto& path:paths) {
+        PIDLIST_ABSOLUTE id=nullptr;
+        if(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&id,0,nullptr))) ids.push_back(id);
+    }
+    for(auto id:ids) items.push_back(ILFindLastID(id));
+    if(!ids.empty() && SUCCEEDED(SHBindToParent(ids[0],IID_PPV_ARGS(&folder),nullptr)))
+        folder->GetUIObjectOf(window,UINT(items.size()),items.data(),__uuidof(T),nullptr,
+                              reinterpret_cast<void**>(result.GetAddressOf()));
+    for(auto id:ids) CoTaskMemFree(id);
+    return result;
+}
+
+// Explorer supplies the verbs, submenus and custom-drawn items for these files.
 class ShellMenu {
     Microsoft::WRL::ComPtr<IContextMenu> context;
     Microsoft::WRL::ComPtr<IContextMenu2> menu2;
@@ -457,18 +480,10 @@ public:
     ShellMenu& operator=(const ShellMenu&)=delete;
     ~ShellMenu() {if(menu) DestroyMenu(menu);}
 
-    bool populate(HWND window,const wstring& target) {
+    bool populate(HWND window,const vector<wstring>& targets) {
         if(!menu) return false;
-        Microsoft::WRL::ComPtr<IShellFolder> folder;
-        PIDLIST_ABSOLUTE absolute=nullptr;
-        if(FAILED(SHParseDisplayName(target.c_str(),nullptr,&absolute,0,nullptr))) return false;
-        PCUITEMID_CHILD item=nullptr;
-        HRESULT hr=SHBindToParent(absolute,IID_PPV_ARGS(&folder),&item);
-        if(SUCCEEDED(hr))
-            hr=folder->GetUIObjectOf(window,1,&item,IID_IContextMenu,nullptr,
-                                     reinterpret_cast<void**>(context.GetAddressOf()));
-        CoTaskMemFree(absolute);
-        if(FAILED(hr)) return false;
+        context=shellItemObject<IContextMenu>(window,targets);
+        if(!context) return false;
         if(FAILED(context.As(&menu3))) context.As(&menu2);
         UINT flags=CMF_NORMAL;
         if(GetKeyState(VK_SHIFT)&0x8000) flags|=CMF_EXTENDEDVERBS;
@@ -482,16 +497,16 @@ public:
         result=msg==WM_INITMENUPOPUP?0:TRUE;
         return menu2->HandleMenuMsg(msg,wp,lp)==S_OK;
     }
-    void show(HWND window,const wstring& target,POINT pt) {
+    void show(HWND window,const vector<wstring>& targets,POINT pt) {
         SetForegroundWindow(window);
-        if(!populate(window,target)) {
+        if(!populate(window,targets)) {
             notify(window,Text::MenuFailed,AppName);
             return;
         }
         UINT id=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,window,nullptr);
         PostMessageW(window,WM_NULL,0,0);
         if(!id) return;
-        wstring directory=parent(target);
+        wstring directory=parent(targets.front());
         CMINVOKECOMMANDINFOEX command{sizeof command};
         command.hwnd=window;
         command.fMask=CMIC_MASK_UNICODE|CMIC_MASK_PTINVOKE;
@@ -626,7 +641,111 @@ struct Panel {
     int dropItem=-1; // the subfolder under the pointer, or the whole widget
     void enableDrop();
     void disableDrop();
-    void dragItem(int index);
+    void dragPicked();
+    // "sel" is the item the keyboard moves from. "mark" is the fixed end of a
+    // Shift selection.
+    std::set<int> picked,bandBase;
+    int mark=-1;
+    bool pickOnRelease=false,toggleOnRelease=false;
+    bool banding=false;
+    POINT bandStart{},bandEnd{}; // relative to the contents, not to the window
+    POINT bandPointer{};
+    void pickOnly(int index) {
+        picked.clear();
+        if(index>=0) picked.insert(index);
+        sel=mark=index;
+        paintAgain();
+    }
+    void togglePick(int index) {
+        if(!picked.erase(index)) picked.insert(index);
+        sel=mark=index;
+        paintAgain();
+    }
+    void pickRange(int index,bool keep) {
+        if(mark<0 || mark>=count()) mark=std::max(0,sel);
+        if(!keep) picked.clear();
+        for(int i=std::min(mark,index);i<=std::max(mark,index);++i) picked.insert(i);
+        sel=index;
+        paintAgain();
+    }
+    void pickAll() {
+        for(int i=0;i<count();++i) picked.insert(i);
+        if(sel<0 && count()) sel=mark=0;
+        paintAgain();
+    }
+    vector<wstring> pickedPaths() const {
+        vector<wstring> result;
+        for(int i:picked) result.push_back(join(path,model.files[i].name));
+        return result;
+    }
+    void pressItem(POINT p,bool ctrl,bool shift) {
+        const int index=hit(p);
+        pickOnRelease=toggleOnRelease=false;
+        pressPoint=p;
+        if(index<0) {
+            // Empty space starts a selection rectangle.
+            if(!ctrl && !shift) pickOnly(-1);
+            bandBase=picked;
+            bandStart=bandEnd={p.x,p.y+scroll};
+            bandPointer=p;
+            banding=true;
+            SetTimer(h,BandTimer,40,nullptr);
+        } else {
+            // A pressed item may be the start of a drag of the whole selection,
+            // so reducing the selection waits for the button's release.
+            if(shift) pickRange(index,ctrl);
+            else if(picked.count(index)) (ctrl?toggleOnRelease:pickOnRelease)=true;
+            else if(ctrl) togglePick(index);
+            else pickOnly(index);
+            itemPress=true;
+        }
+        SetCapture(h);
+    }
+    void releaseItem() {
+        const bool toggle=std::exchange(toggleOnRelease,false),only=std::exchange(pickOnRelease,false);
+        itemPress=false;ReleaseCapture();
+        const int index=hit(pressPoint);
+        if(index<0 || !picked.count(index)) return;
+        if(toggle) togglePick(index);
+        else if(only) pickOnly(index);
+    }
+    RECT band() const {
+        return {std::min(bandStart.x,bandEnd.x),std::min(bandStart.y,bandEnd.y)-scroll,
+                std::max(bandStart.x,bandEnd.x)+1,std::max(bandStart.y,bandEnd.y)-scroll+1};
+    }
+    void moveBand(POINT p) {
+        bandPointer=p;
+        bandEnd={p.x,std::clamp(int(p.y),top(),bottom())+scroll};
+        const RECT area=band();
+        picked=bandBase;
+        for(int i=0;i<count();++i) {
+            RECT r=box(i),common{};
+            InflateRect(&r,compact?0:-u(8),compact?0:-u(6));
+            if(IntersectRect(&common,&r,&area)) {picked.insert(i);sel=mark=i;}
+        }
+        paintAgain();
+    }
+    void scrollBand() {
+        const int step=bandPointer.y<top()?-1:bandPointer.y>=bottom()?1:0;
+        if(!step || !limit()) return;
+        setScroll(scroll+step*std::max(1,row()/4));
+        moveBand(bandPointer);
+    }
+    void endBand() {
+        if(!banding) return;
+        banding=false;
+        KillTimer(h,BandTimer);
+        paintAgain();
+    }
+    void openPicked() {
+        const auto targets=pickedPaths();
+        if(targets.size()>OpenWithoutAsking && MessageBoxW(h,tr(Text::OpenMany,std::to_wstring(targets.size())).c_str(),AppName,
+            MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION|(rightToLeft()?MB_RTLREADING|MB_RIGHT:0))!=IDYES) return;
+        bool failed=false;
+        for(const auto& target:targets)
+            failed|=reinterpret_cast<INT_PTR>(ShellExecuteW(h,L"open",target.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32;
+        if(failed) notify(h,Text::OpenFailed,AppName);
+    }
     void acceptDrop(const vector<wstring>& files,const wstring& text);
     enum Lock {LockMove=1,LockSize=2,LockEdit=4,LockPlace=LockMove|LockSize};
     int locks=0;
@@ -636,7 +755,7 @@ struct Panel {
     std::unique_ptr<Panel> child;
     int expanded=-1;
     Entry pendingOpen{};
-    wstring shellTarget;
+    vector<wstring> shellTargets;
     ShellMenu* activeMenu=nullptr;
     ULONGLONG leaveSince=0;
     RECT anchor{};
@@ -798,9 +917,15 @@ struct Panel {
         closeChild();
         scroll=std::clamp(value,0,limit());hover=-1;paintAgain();
     }
-    void focus(int index) {
+    void focus(int index,bool extend=false) {
         if(!count()) return;
-        sel=std::clamp(index,0,count()-1);
+        index=std::clamp(index,0,count()-1);
+        if(extend) pickRange(index,false);
+        else pickOnly(index);
+        reveal();
+    }
+    void reveal() {
+        if(sel<0 || sel>=count()) return;
         RECT r=box(sel);
         if(r.top<top()) setScroll(scroll+r.top-top());
         else if(r.bottom>bottom()) setScroll(scroll+r.bottom-bottom());
@@ -894,17 +1019,29 @@ struct Panel {
                 if(history.size()>=64) history.erase(history.begin());
                 history.push_back(path);
             }
-            model=Result{};scroll=0;sel=hover=-1;
+            endBand();
+            picked.clear();bandBase.clear();
+            model=Result{};scroll=0;sel=mark=hover=-1;
             path=std::move(dest);
         }
         busy=true; directory.request(path);paintAgain();
     }
     void update() {
         auto next=directory.take(); if(!next) return;
-        wstring before=sel>=0?model.files[sel].name:L"";
-        model=std::move(*next);busy=false;sel=-1;
-        if(!before.empty()) for(int i=0;i<count();++i) {
-            if(model.files[i].name==before){sel=i;break;}
+        // Items keep their selection by name, since their places may change.
+        auto nameAt=[this](int i) {return i>=0 && i<count()?model.files[i].name:wstring();};
+        const wstring current=nameAt(sel),fixed=nameAt(mark);
+        std::unordered_set<wstring> chosen,base;
+        for(int i:picked) chosen.insert(nameAt(i));
+        for(int i:bandBase) base.insert(nameAt(i));
+        model=std::move(*next);busy=false;sel=mark=-1;
+        picked.clear();bandBase.clear();
+        for(int i=0;i<count();++i) {
+            const auto& name=model.files[i].name;
+            if(name==current) sel=i;
+            if(name==fixed) mark=i;
+            if(chosen.count(name)) picked.insert(i);
+            if(base.count(name)) bandBase.insert(i);
         }
         if(owner) placeFlyout();
         setScroll(scroll);
@@ -940,7 +1077,9 @@ struct Panel {
     }
     void openChild() {
         KillTimer(h,HoverTimer);
-        if(dragging || dropping) return;
+        if(dragging || dropping || banding) return;
+        // A list would cover the items while several are being selected.
+        if((GetKeyState(VK_CONTROL)|GetKeyState(VK_SHIFT))&0x8000) return;
         const Board* shared=rootPanel()->board;
         if(shared && !shared->hoverLists) return;
         POINT cursor{};
@@ -999,28 +1138,28 @@ struct Panel {
     }
     void requestShellMenu(POINT pt) {
         Panel* root=rootPanel();
-        if(root->activeMenu || !root->shellTarget.empty()) return;
+        if(root->activeMenu || !root->shellTargets.empty()) return;
         if(pt.x==-1 && pt.y==-1) GetCursorPos(&pt);
         POINT local=pt;
         ScreenToClient(h,&local);
         int index=hit(local);
         if(index<0) return;
         closeChild();
-        sel=index;paintAgain();
-        root->shellTarget=join(path,model.files[index].name);
+        if(!picked.count(index)) pickOnly(index);
+        root->shellTargets=pickedPaths();
         // Host the modal menu on the widget, since shell actions can remove the flyout.
         PostMessageW(root->h,ShowShellMenu,0,MAKELPARAM(pt.x,pt.y));
     }
     void showShellMenu(POINT pt) {
-        if(activeMenu || shellTarget.empty()) return;
+        if(activeMenu || shellTargets.empty()) return;
         ShellMenu menu;
         activeMenu=&menu;
-        menu.show(h,shellTarget,pt);
+        menu.show(h,shellTargets,pt);
         activeMenu=nullptr;
-        shellTarget.clear();
+        shellTargets.clear();
         for(Panel* panel=this;panel;panel=panel->child.get()) {
             panel->leaveSince=0;
-            if(panel->owner) {panel->sel=-1;panel->paintAgain();}
+            if(panel->owner) panel->pickOnly(-1);
             // Take any directory change that arrived during the modal menu loop.
             PostMessageW(panel->h,Updated,0,0);
         }
@@ -1116,8 +1255,9 @@ struct Panel {
         for(int i=first;i<count();++i) {
             RECT r=box(i);if(r.top>=bottom())break;
             auto& f=model.files[i];
-            if(i==sel || i==hover || i==expanded || i==dropItem)
-                tile(dc,{r.left+u(2),r.top+u(1),r.right-u(2),r.bottom-u(1)},i==sel || i==dropItem);
+            const bool chosen=picked.count(i)!=0;
+            if(chosen || i==hover || i==expanded || i==dropItem)
+                tile(dc,{r.left+u(2),r.top+u(1),r.right-u(2),r.bottom-u(1)},chosen || i==dropItem);
             int size=u(iconSize());
             int x=compact?r.left+u(owner && opensLeft?24:12):(r.left+r.right-size)/2;
             int y=r.top+u(10);
@@ -1147,6 +1287,12 @@ struct Panel {
             label(dc,bold,state,{0,mid-u(27),width,mid},c.text,reading|DT_CENTER|DT_SINGLELINE|DT_VCENTER);
             label(dc,normal,busy?L"":tr(model.error?Text::RetryHint:Text::EmptyHint),
                 {0,mid,width,mid+u(28)},c.dim,reading|DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        }
+        if(banding && (bandStart.x!=bandEnd.x || bandStart.y!=bandEnd.y)) {
+            const RECT r=band();
+            const int line=std::max(1,u(1));
+            fill(dc,{r.left,r.top,r.right,r.top+line},c.accent);fill(dc,{r.left,r.bottom-line,r.right,r.bottom},c.accent);
+            fill(dc,{r.left,r.top,r.left+line,r.bottom},c.accent);fill(dc,{r.right-line,r.top,r.right,r.bottom},c.accent);
         }
         RestoreDC(dc,saved);
         if(limit()>0) roundBox(dc,thumb(),c.dim,u(4));
@@ -1178,7 +1324,8 @@ struct Panel {
             model.error?wstring(tr(Text::AccessError))+L" · "+std::to_wstring(model.error):
             tr(Text::ItemCount,std::to_wstring(count()));
         if(!busy && !model.error && !model.watching) msg+=L" · "+wstring(tr(Text::RefreshHint));
-        if(sel>=0) msg+=L"   /   "+model.files[sel].name;
+        if(picked.size()==1) msg+=L"   /   "+model.files[*picked.begin()].name;
+        else if(picked.size()>1) msg+=L"   /   "+tr(Text::SelectedCount,std::to_wstring(picked.size()));
         label(dc,miniSize,msg,{u(31),cy-u(12),width-u(105),cy+u(12)},c.dim);
         label(dc,miniSize,tr(mode==Desktop?Text::StatusDesktop:mode==Top?Text::StatusTop:Text::StatusWindow),
             {width-u(103),cy-u(12),width-u(locks && !locked(LockSize)?42:24),cy+u(12)},c.dim,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
@@ -1454,11 +1601,15 @@ struct Panel {
         if(command>=SizeMenu && command<=SizeMenu+LastSize) {
             (compact?listSize:gridSize)=command-SizeMenu;
             setScroll(0);
-            if(sel>=0) focus(sel);
+            reveal();
             save();return;
         }
-        if(target.empty() && sel>=0 && sel<count()) {
-            target=join(path,model.files[sel].name);dir=model.files[sel].dir;
+        if(target.empty() && picked.size()==1) {
+            const auto& item=model.files[*picked.begin()];
+            target=join(path,item.name);dir=item.dir;
+        } else if(target.empty() && picked.size()>1) {
+            if(command==Open) {openPicked();return;}
+            if(command==Copy) for(const auto& file:pickedPaths()) target+=(target.empty()?L"":L"\r\n")+file;
         }
         switch(command) {
         case Back:
@@ -1477,6 +1628,7 @@ struct Panel {
             if(!noteText.empty() && !board->hidden && MessageBoxW(h,tr(Text::DeleteNote),AppName,
                 MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION|(rightToLeft()?MB_RTLREADING|MB_RIGHT:0))!=IDYES) return;
             board->remove(this);return;
+        case SelectAll: if(folder()) pickAll();return;
         case Rename: editTitle();return;
         case Settings: if(board && !board->ini.empty()) board->openSettings(h);return;
         case Pin: locks=locked(LockPlace)?locks&~LockPlace:locks|LockPlace;paintAgain();break;
@@ -1523,7 +1675,7 @@ struct Panel {
         case Refresh: navigate(path,false);break;
         case List: case Grid: case Views:
             compact=command==Views?!compact:command==List;
-            setScroll(0);if(sel>=0)focus(sel);break;
+            setScroll(0);reveal();break;
         case Desktop: case Floating: case Top:
             mode=command;position();break;
         case Quit: PostQuitMessage(0);return;
@@ -1563,6 +1715,7 @@ struct Panel {
             for(int i=0;i<NoteColorCount;++i) item(paper,NoteColorMenu+i,tr(names[i]),i==noteColor);
             submenu(paper,Text::NoteColor);
         } else {
+        if(count()) add(SelectAll,Text::SelectAll,L"Ctrl+A");
         add(Explorer,Text::Explore,L"Ctrl+E");
         add(Up,Text::ParentFolder,L"Alt+↑");add(Refresh,Text::Refresh,L"F5");sep();
         add(Grid,Text::IconGrid,L"",!compact);add(List,Text::CompactList,L"",compact);
@@ -1641,6 +1794,7 @@ struct Panel {
             if(wp==NoteTimer) {KillTimer(h,NoteTimer);save();return 0;}
             if(wp==DesktopFallbackTimer && board) board->checkDesktop();
             if(rootPanel()->activeMenu) return 0;
+            if(wp==BandTimer && banding) scrollBand();
             if(wp==HoverTimer) openChild();
             if(wp==LeaveTimer) checkPointer();
             return 0;
@@ -1771,15 +1925,15 @@ struct Panel {
                 if(p.y>=r.top && p.y<r.bottom) {dragScroll=true;grab=p.y-r.top;SetCapture(h);}
                 else setScroll(scroll+(p.y<r.top?-view():view()));
             } else if(onNote(p)) editNote(&p);
-            else {
-                sel=hit(p);paintAgain();
-                if(sel>=0) {itemPress=true;pressPoint=p;SetCapture(h);}
-            }
+            else if(folder()) pressItem(p,(wp&MK_CONTROL)!=0,(wp&MK_SHIFT)!=0);
             return 0;
         }
         case WM_LBUTTONDBLCLK:
             if(photo && photoImage && !onTitle(p) && control(p)<0) {execute(Open);return 0;}
-            if(!owner && hit(p)>=0 && sel==hit(p))execute(Open);
+            if(owner || !folder() || hit(p)<0) return 0;
+            // Quick clicks with Ctrl or Shift keep changing the selection.
+            if(wp&(MK_CONTROL|MK_SHIFT)) pressItem(p,(wp&MK_CONTROL)!=0,(wp&MK_SHIFT)!=0);
+            else if(picked.count(hit(p))) execute(Open);
             return 0;
         case WM_SETCURSOR: {
             POINT cursor{};
@@ -1794,9 +1948,10 @@ struct Panel {
                 else if(photo && !photoImage && !photoBusy) execute(Choose);
                 return 0;
             }
-            if(itemPress){itemPress=false;ReleaseCapture();}
+            if(itemPress) releaseItem();
+            if(banding) {endBand();ReleaseCapture();}
             if(dragScroll){dragScroll=false;ReleaseCapture();}return 0;
-        case WM_CAPTURECHANGED:dragScroll=titlePress=itemPress=false;return 0;
+        case WM_CAPTURECHANGED:endBand();dragScroll=titlePress=itemPress=false;return 0;
         case WM_MOUSEMOVE: {
             if(titlePress) {
                 if(std::abs(p.x-pressPoint.x)<=GetSystemMetrics(SM_CXDRAG) &&
@@ -1812,9 +1967,10 @@ struct Panel {
                 if(std::abs(p.x-pressPoint.x)<=GetSystemMetrics(SM_CXDRAG) &&
                    std::abs(p.y-pressPoint.y)<=GetSystemMetrics(SM_CYDRAG)) return 0;
                 itemPress=false;ReleaseCapture();
-                if(hit(pressPoint)==sel) dragItem(sel);
+                if(picked.count(hit(pressPoint))) dragPicked();
                 return 0;
             }
+            if(banding) {moveBand(p);return 0;}
             if(dragScroll) {
                 RECT r=thumb();
                 setScroll(MulDiv(p.y-top()-grab,limit(),std::max(1,view()-int(r.bottom-r.top))));return 0;
@@ -1848,7 +2004,7 @@ struct Panel {
         case WM_CONTEXTMENU: {
             if(owner) {requestShellMenu(p);return 0;}
             if(p.x==-1 && p.y==-1 && sel>=0) {
-                focus(sel);
+                reveal();
                 RECT r=box(sel);
                 p={(r.left+r.right)/2,(r.top+r.bottom)/2};
                 ClientToScreen(h,&p);
@@ -1858,7 +2014,7 @@ struct Panel {
             ScreenToClient(h,&over);
             if(!(p.x==-1 && p.y==-1) && hit(over)>=0) {requestShellMenu(p);return 0;}
             if(p.x==-1 && p.y==-1) {p={u(32),u(54)};ClientToScreen(h,&p);popup(p);}
-            else {POINT local=p;ScreenToClient(h,&local);sel=hit(local);paintAgain();popup(p);}
+            else {POINT local=p;ScreenToClient(h,&local);pickOnly(hit(local));popup(p);}
             return 0;
         }
         case WM_SYSKEYDOWN:
@@ -1873,22 +2029,24 @@ struct Panel {
                 if(wp=='O')execute(Choose);
                 if(wp=='E')execute(Explorer);
                 if(wp=='C')execute(Copy);
+                if(wp=='A')execute(SelectAll);
                 return 0;
             }
+            const bool extend=(GetKeyState(VK_SHIFT)&0x8000)!=0;
             switch(wp) {
             case VK_F5:execute(Refresh);break;
             case VK_F2:execute(Rename);break;
             case VK_RETURN:execute(Open);break;
             case VK_BACK:execute(Back);break;
-            case VK_ESCAPE:closeChild();sel=-1;paintAgain();break;
-            case VK_LEFT:focus(sel-1);break;
-            case VK_RIGHT:focus(sel+1);break;
-            case VK_UP:focus(sel-cols());break;
-            case VK_DOWN:focus(sel<0?0:sel+cols());break;
-            case VK_HOME:focus(0);break;
-            case VK_END:focus(count()-1);break;
-            case VK_PRIOR:focus(sel-std::max(1,view()/row())*cols());break;
-            case VK_NEXT:focus(sel+std::max(1,view()/row())*cols());break;
+            case VK_ESCAPE:closeChild();if(banding) ReleaseCapture();pickOnly(-1);break;
+            case VK_LEFT:focus(sel-1,extend);break;
+            case VK_RIGHT:focus(sel+1,extend);break;
+            case VK_UP:focus(sel-cols(),extend);break;
+            case VK_DOWN:focus(sel<0?0:sel+cols(),extend);break;
+            case VK_HOME:focus(0,extend);break;
+            case VK_END:focus(count()-1,extend);break;
+            case VK_PRIOR:focus(sel-std::max(1,view()/row())*cols(),extend);break;
+            case VK_NEXT:focus(sel+std::max(1,view()/row())*cols(),extend);break;
             }
             return 0;
         }

@@ -2,20 +2,6 @@
 // Included by main.cpp after Panel. Windows' own folder objects carry out the
 // file operations, so copying, moving and conflicts work as in File Explorer.
 
-template<class T>
-Microsoft::WRL::ComPtr<T> shellItemObject(HWND window,const wstring& path) {
-    using Microsoft::WRL::ComPtr;
-    ComPtr<T> result;
-    ComPtr<IShellFolder> folder;
-    PIDLIST_ABSOLUTE absolute=nullptr;
-    PCUITEMID_CHILD item=nullptr;
-    if(FAILED(SHParseDisplayName(path.c_str(),nullptr,&absolute,0,nullptr))) return result;
-    if(SUCCEEDED(SHBindToParent(absolute,IID_PPV_ARGS(&folder),&item)))
-        folder->GetUIObjectOf(window,1,&item,__uuidof(T),nullptr,reinterpret_cast<void**>(result.GetAddressOf()));
-    CoTaskMemFree(absolute);
-    return result;
-}
-
 inline Microsoft::WRL::ComPtr<IDropTarget> folderDropTarget(HWND window,const wstring& path) {
     using Microsoft::WRL::ComPtr;
     ComPtr<IDropTarget> result;
@@ -186,10 +172,10 @@ void Panel::disableDrop() {
     dropTarget->Release();
     dropTarget=nullptr;
 }
-void Panel::dragItem(int index) {
-    if(index<0 || index>=count()) return;
+void Panel::dragPicked() {
+    if(picked.empty()) return;
     closeChild();
-    auto object=shellItemObject<IDataObject>(h,join(path,model.files[index].name));
+    auto object=shellItemObject<IDataObject>(h,pickedPaths());
     if(!object) return;
     dragging=true;
     DWORD effect=0;

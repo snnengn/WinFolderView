@@ -623,12 +623,12 @@ int wmain(int argc,wchar_t** argv) {
             assert(waitFor(target,1) && target.dropTarget);
             {
                 ShellMenu menu;
-                assert(menu.populate(target.h,join(from,L"bir.txt")));
+                assert(menu.populate(target.h,{join(from,L"bir.txt"),join(from,L"iki.txt")}));
             }
             auto screen=[](Panel& panel,int x,int y) {POINT p{x,y};ClientToScreen(panel.h,&p);return POINTL{p.x,p.y};};
             constexpr DWORD all=DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
-            auto drop=[&](Panel& panel,const wstring& file,DWORD keys,POINTL at) {
-                auto object=shellItemObject<IDataObject>(panel.h,file);
+            auto dropFiles=[&](Panel& panel,const vector<wstring>& files,DWORD keys,POINTL at) {
+                auto object=shellItemObject<IDataObject>(panel.h,files);
                 assert(object);
                 DWORD effect=all;
                 assert(SUCCEEDED(panel.dropTarget->DragEnter(object.Get(),keys|MK_LBUTTON,at,&effect)));
@@ -642,6 +642,7 @@ int wmain(int argc,wchar_t** argv) {
                 assert(!panel.dropping && panel.dropItem==-1);
                 return shown;
             };
+            auto drop=[&](Panel& panel,const wstring& file,DWORD keys,POINTL at) {return dropFiles(panel,{file},keys,at);};
             auto settle=[&](const wstring& name) {
                 for(int i=0;i<150 && !exists(name);++i) waitFor(target,-1,20);
                 assert(exists(name));
@@ -671,6 +672,71 @@ int wmain(int argc,wchar_t** argv) {
             SendMessageW(target.h,WM_LBUTTONUP,0,press);
             assert(!target.itemPress && !target.dragging);
 
+            {
+                // Several files at once: here "Alt", "a.txt", "b.txt", "iki.txt".
+                make(join(to,L"a.txt"));make(join(to,L"b.txt"));
+                assert(waitFor(target,4));
+                using Set=std::set<int>;
+                auto point=[&](int i) {RECT r=target.box(i);return MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);};
+                auto down=[&](int i,WPARAM keys) {SendMessageW(target.h,WM_LBUTTONDOWN,MK_LBUTTON|keys,point(i));};
+                auto up=[&](int i) {SendMessageW(target.h,WM_LBUTTONUP,0,point(i));};
+                auto click=[&](int i,WPARAM keys=0) {down(i,keys);up(i);};
+                click(1);assert(target.picked==Set{1});
+                click(3,MK_CONTROL);assert((target.picked==Set{1,3}));
+                down(3,MK_CONTROL);assert((target.picked==Set{1,3}));
+                up(3);assert(target.picked==Set{1});
+                SendMessageW(target.h,WM_LBUTTONDBLCLK,MK_LBUTTON|MK_CONTROL,point(3));up(3);
+                assert((target.picked==Set{1,3}));
+                click(1);assert(target.picked==Set{1});
+                click(3,MK_SHIFT);assert((target.picked==Set{1,2,3}));
+                click(0,MK_SHIFT);assert((target.picked==Set{0,1}));
+                click(3,MK_SHIFT|MK_CONTROL);assert((target.picked==Set{0,1,2,3}));
+                // Pressing a selected item keeps the group until the release.
+                down(2,0);assert(target.picked.size()==4);up(2);assert(target.picked==Set{2});
+                target.focus(1);target.focus(2,true);target.focus(3,true);
+                assert((target.picked==Set{1,2,3}));
+                target.focus(2,true);assert((target.picked==Set{1,2}));
+                target.execute(Views);assert((target.picked==Set{1,2}));target.execute(Views);
+                target.execute(SelectAll);assert(target.picked.size()==4);
+                render(target,nullptr);
+                SendMessageW(target.h,WM_KEYDOWN,VK_ESCAPE,0);assert(target.picked.empty());
+                // The selection follows the files when the folder changes.
+                click(1);click(3,MK_CONTROL);
+                make(join(to,L"aa.txt"));assert(waitFor(target,5));
+                assert((target.pickedPaths()==vector<wstring>{join(to,L"a.txt"),join(to,L"iki.txt")}));
+                assert(DeleteFileW(join(to,L"aa.txt").c_str()));assert(waitFor(target,4));
+                // A rectangle from the empty space, in the list view.
+                target.execute(List);
+                SetWindowPos(target.h,nullptr,0,0,target.u(400),target.u(420),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+                RECT upper=target.box(1),last=target.box(3);
+                LPARAM below=MAKELPARAM(target.u(60),last.bottom+target.u(20)),above=MAKELPARAM(target.u(200),upper.top+target.u(5));
+                assert(last.bottom+target.u(20)<target.bottom());
+                SendMessageW(target.h,WM_LBUTTONDOWN,MK_LBUTTON,below);
+                assert(target.banding && target.picked.empty());
+                SendMessageW(target.h,WM_MOUSEMOVE,MK_LBUTTON,above);
+                assert((target.picked==Set{1,2,3}));
+                render(target,L"bin\\band.bmp");
+                SendMessageW(target.h,WM_LBUTTONUP,0,above);
+                assert(!target.banding && (target.picked==Set{1,2,3}));
+                SendMessageW(target.h,WM_LBUTTONDOWN,MK_LBUTTON|MK_CONTROL,below);
+                SendMessageW(target.h,WM_LBUTTONUP,0,below);
+                assert(target.picked.size()==3);
+                target.execute(Grid);
+                // The whole selection moves into the subfolder, but not into itself.
+                RECT alt=target.box(0);
+                POINTL onAlt=screen(target,(alt.left+alt.right)/2,(alt.top+alt.bottom)/2);
+                const auto group=target.pickedPaths();
+                assert(group.size()==3);
+                assert(dropFiles(target,{inside,join(to,L"a.txt")},0,onAlt)==DROPEFFECT_NONE);
+                assert(dropFiles(target,{join(to,L"a.txt"),join(to,L"b.txt")},0,onAlt)==DROPEFFECT_MOVE);
+                settle(join(inside,L"a.txt"));settle(join(inside,L"b.txt"));
+                assert(waitFor(target,2));
+                assert(target.pickedPaths()==vector<wstring>{join(to,L"iki.txt")});
+                for(const auto& f:{L"a.txt",L"b.txt"}) assert(DeleteFileW(join(inside,f).c_str()));
+                SendMessageW(target.h,WM_LBUTTONDOWN,MK_LBUTTON,below);
+                SendMessageW(target.h,WM_LBUTTONUP,0,below);
+                puts("PASS: multiple selection: Ctrl, Shift, rectangle, select all, live changes, group move");
+            }
             assert(board.create(L"",false,source,Kind::Photo) && board.createNote(source));
             Panel& card=*board.widgets[board.widgets.size()-2];
             Panel& paper=*board.widgets.back();
@@ -680,7 +746,8 @@ int wmain(int argc,wchar_t** argv) {
             assert(drop(card,join(from,L"üç.png"),0,middle)==DROPEFFECT_NONE);
             card.locks=0;
             assert(drop(card,join(from,L"üç.png"),0,middle)==DROPEFFECT_COPY);
-            assert(card.path==join(from,L"üç.png") && exists(card.path));
+            // Windows may return the drive letter in the other case.
+            assert(!_wcsicmp(card.path.c_str(),join(from,L"üç.png").c_str()) && exists(card.path));
             paper.finishNote();
             paper.acceptDrop({},L"ilk\nsatır");paper.acceptDrop({},L"son");
             assert(paper.noteText==L"ilk\r\nsatır\r\nson");

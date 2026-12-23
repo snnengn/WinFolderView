@@ -65,6 +65,10 @@ gösterir. Masaüstü modunda widget’lar diğer uygulamaların arkasında kal�
 • Liste ve ızgara arasında geçmek için üç noktanın solundaki düğmeyi kullanın.
 • Bir dosya veya klasöre sağ tıklayınca Windows’un klasik menüsü açılır.
   Başlığa veya boş alana sağ tıklayınca widget’ın kendi menüsü açılır.
+• Birden çok öğe seçmek için Ctrl tuşunu basılı tutarak tıklayın. Shift ile
+  tıklayınca aradaki öğelerin hepsi, Ctrl+A ile tümü seçilir. Boş bir alandan
+  sürükleyerek seçim çerçevesi de çizebilirsiniz. Esc seçimi kaldırır.
+  Sürükleme, sağ tık menüsü, Enter ve Ctrl+C seçili öğelerin hepsine uygulanır.
 • Dosyaları widget’tan Gezgin’e, başka programlara veya başka bir widget’a
   sürükleyebilirsiniz. Widget’a bırakılan dosya o klasöre, bir alt klasörün
   üzerine bırakılan dosya onun içine gider. Gezgin’deki gibi aynı sürücüde
@@ -84,6 +88,8 @@ Ctrl+Shift+L  Tüm widget’ları sabitle veya çöz
 Ctrl+O      Bu widget’ın klasörünü değiştir
 F2          Widget başlığını değiştir
 Ctrl+,      Ayarlar
+Ctrl+A      Tümünü seç
+Shift+Oklar Seçimi genişlet
 Ctrl+E      Mevcut klasörü Dosya Gezgini’nde aç
 Alt+↑       Üst klasöre çık
 Backspace   Geri dön
