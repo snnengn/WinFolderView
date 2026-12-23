@@ -108,7 +108,7 @@ inline SIZE photoWindowSize(const PhotoImage& photo,int dpi,int tilt) {
 
 // Draws into premultiplied pixels. Everything outside the card stays clear.
 inline void drawPhotoCard(DWORD* pixels,int w,int h,int dpi,int tilt,const PhotoImage* photo,
-                          const std::wstring& caption,const std::wstring& message,int menuState) {
+                          const std::wstring& caption,const std::wstring& message,int menuState,bool locked=false) {
     using namespace Gdiplus;
     static const bool started=[] {
         ULONG_PTR token=0;
@@ -216,6 +216,16 @@ inline void drawPhotoCard(DWORD* pixels,int w,int h,int dpi,int tilt,const Photo
         g.FillEllipse(&back,r);
         for(int i=-1;i<=1;++i)
             g.FillEllipse(&dot,r.X+r.Width/2+i*6*unit-1.5f*unit,r.Y+r.Height/2-1.5f*unit,3*unit,3*unit);
+        if(locked) {
+            RectF badge=r;
+            badge.Offset(-34*unit,0);
+            g.FillEllipse(&back,badge);
+            FontFamily symbols(L"Segoe MDL2 Assets");
+            Font font(&symbols,13*unit,FontStyleRegular,UnitPixel);
+            StringFormat middle;
+            middle.SetAlignment(StringAlignmentCenter);middle.SetLineAlignment(StringAlignmentCenter);
+            g.DrawString(L"\xE72E",1,&font,badge,&middle,&dot);
+        }
     }
 }
 

@@ -262,12 +262,12 @@ int wmain(int argc,wchar_t** argv) {
             SendMessageW(left.titleEdit,WM_KEYDOWN,VK_ESCAPE,0);
             waitFor(left,-1,50);
             // Dragging the words must not start editing. Pinning avoids a modal move here.
-            left.pinned=true;
+            left.locks=Panel::LockMove;
             SendMessageW(left.h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(inside.x,inside.y));
             SendMessageW(left.h,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(inside.x+30,inside.y));
             SendMessageW(left.h,WM_LBUTTONUP,0,MAKELPARAM(inside.x+30,inside.y));
             assert(!left.titlePress && !left.titleEdit);
-            left.pinned=false;
+            left.locks=0;
             puts("PASS: click title to rename, drag title without renaming");
         }
         {
@@ -409,7 +409,7 @@ int wmain(int argc,wchar_t** argv) {
         SendMessageW(right.h,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WHEEL_DELTA),0);
         assert(right.iconSize()==48 && right.row()==right.u(108));
         right.execute(List);
-        assert(!left.pinned && left.iconSize()==32);
+        assert(!left.locks && left.iconSize()==32);
         RECT expected{};
         GetWindowRect(right.h,&expected);
         board.saveLayout();
@@ -428,7 +428,33 @@ int wmain(int argc,wchar_t** argv) {
         puts("PASS: smooth text, transparency and blur rendering, inheritance and persistence");
         puts("PASS: theme rendering, inheritance and independent persistence");
         auto& restored=*board.widgets[1];
-        assert(restored.pinned && restored.iconSize()==48 && restored.gridSize==3);
+        assert(restored.locks==Panel::LockPlace && restored.iconSize()==48 && restored.gridSize==3);
+        restored.execute(PinSize);
+        assert(SendMessageW(restored.h,WM_NCHITTEST,0,header)==HTCLIENT);
+        assert(SendMessageW(restored.h,WM_NCHITTEST,0,corner)==HTBOTTOMRIGHT);
+        render(restored,nullptr);
+        restored.execute(PinPosition);restored.execute(PinSize);
+        assert(SendMessageW(restored.h,WM_NCHITTEST,0,header)==HTCAPTION);
+        assert(SendMessageW(restored.h,WM_NCHITTEST,0,corner)==HTCLIENT);
+        // Locked editing keeps the title, the folder and the widget itself.
+        restored.execute(LockEditing);
+        restored.execute(Rename);restored.execute(Choose);restored.execute(RemoveWidget);
+        assert(!restored.titleEdit && board.widgets.size()==2 && restored.path==second);
+        RECT words=restored.titleBox();
+        assert(!restored.onTitle({words.left+3,words.top+10}));
+        assert(!board.allPinned());
+        restored.execute(PinAll);
+        assert(board.allPinned() && board.widgets[0]->locks==Panel::LockPlace && restored.locks==7);
+        assert(GetPrivateProfileIntW(L"Panel",L"Locks",0,board.ini.c_str())==3);
+        restored.execute(PinAll);
+        assert(!board.widgets[0]->locks && restored.locks==Panel::LockEdit);
+        restored.execute(LockEditing);
+        // The single switch of earlier versions means position and size.
+        assert(WritePrivateProfileStringW(L"Panel2",L"Locks",nullptr,board.ini.c_str()));
+        assert(WritePrivateProfileStringW(L"Panel2",L"Pinned",L"1",board.ini.c_str()));
+        restored.load();
+        assert(restored.locks==Panel::LockPlace);
+        puts("PASS: separate position, size and editing locks, lock all, old setting");
         restored.execute(Pin);
         assert(SendMessageW(restored.h,WM_NCHITTEST,0,header)==HTCAPTION);
         assert(SendMessageW(restored.h,WM_NCHITTEST,0,corner)==HTBOTTOMRIGHT);
@@ -456,6 +482,10 @@ int wmain(int argc,wchar_t** argv) {
             SendMessageW(paper->noteEdit,WM_KEYDOWN,VK_ESCAPE,0);
             waitFor(*paper,-1,30);
             assert(!paper->noteEdit && paper->noteText==text);
+            paper->execute(LockEditing);
+            paper->editNote();
+            assert(!paper->noteEdit && !paper->onNote({paper->u(30),paper->u(80)}));
+            paper->execute(LockEditing);
             paper->execute(NoteColorMenu+3);
             for(int command:{int(Back),int(Up),int(Refresh),int(Views),int(Explorer),SizeMenu+4,ThemeMenu+Mica}) paper->execute(command);
             assert(paper->path.empty() && !paper->busy && !paper->compact && paper->theme==Classic);
@@ -577,6 +607,92 @@ int wmain(int argc,wchar_t** argv) {
             board.retired.clear();
             assert(board.widgets.size()==1 && DeleteFileW(file.c_str()));
             puts("PASS: photos: camera rotation, shape, caption, tilt, persistence, removal");
+        }
+        {
+            const auto from=join(folder,L"Kaynak ğ"),to=join(folder,L"Hedef"),inside=join(to,L"Alt");
+            for(const auto& d:{from,to,inside}) assert(CreateDirectoryW(d.c_str(),nullptr));
+            auto make=[](const wstring& name) {
+                auto f=CreateFileW(name.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+                assert(f!=INVALID_HANDLE_VALUE);CloseHandle(f);
+            };
+            auto exists=[](const wstring& name) {return GetFileAttributesW(name.c_str())!=INVALID_FILE_ATTRIBUTES;};
+            make(join(from,L"bir.txt"));make(join(from,L"iki.txt"));make(join(from,L"üç.png"));
+            HWND source=board.widgets.front()->h;
+            assert(board.create(to,false,source));
+            Panel& target=*board.widgets.back();
+            assert(waitFor(target,1) && target.dropTarget);
+            {
+                ShellMenu menu;
+                assert(menu.populate(target.h,join(from,L"bir.txt")));
+            }
+            auto screen=[](Panel& panel,int x,int y) {POINT p{x,y};ClientToScreen(panel.h,&p);return POINTL{p.x,p.y};};
+            constexpr DWORD all=DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
+            auto drop=[&](Panel& panel,const wstring& file,DWORD keys,POINTL at) {
+                auto object=shellItemObject<IDataObject>(panel.h,file);
+                assert(object);
+                DWORD effect=all;
+                assert(SUCCEEDED(panel.dropTarget->DragEnter(object.Get(),keys|MK_LBUTTON,at,&effect)));
+                effect=all;
+                assert(SUCCEEDED(panel.dropTarget->DragOver(keys|MK_LBUTTON,at,&effect)));
+                render(panel,nullptr);
+                if(effect==DROPEFFECT_NONE) {panel.dropTarget->DragLeave();return effect;}
+                DWORD shown=effect;
+                effect=all;
+                assert(SUCCEEDED(panel.dropTarget->Drop(object.Get(),keys,at,&effect)));
+                assert(!panel.dropping && panel.dropItem==-1);
+                return shown;
+            };
+            auto settle=[&](const wstring& name) {
+                for(int i=0;i<150 && !exists(name);++i) waitFor(target,-1,20);
+                assert(exists(name));
+            };
+            POINTL empty=screen(target,target.width/2,target.bottom()-target.u(4));
+            // The same drive moves, Ctrl copies, a subfolder takes the file itself.
+            assert(drop(target,join(from,L"bir.txt"),0,empty)==DROPEFFECT_MOVE);
+            settle(join(to,L"bir.txt"));
+            assert(waitFor(target,2) && !exists(join(from,L"bir.txt")));
+            assert(drop(target,join(from,L"iki.txt"),MK_CONTROL,empty)==DROPEFFECT_COPY);
+            settle(join(to,L"iki.txt"));
+            assert(waitFor(target,3) && exists(join(from,L"iki.txt")));
+            RECT sub=target.box(0);
+            POINTL onSub=screen(target,(sub.left+sub.right)/2,(sub.top+sub.bottom)/2);
+            assert(target.model.files[0].name==L"Alt");
+            assert(drop(target,join(to,L"bir.txt"),0,empty)==DROPEFFECT_NONE);
+            assert(drop(target,inside,0,onSub)==DROPEFFECT_NONE);
+            assert(drop(target,to,0,onSub)==DROPEFFECT_NONE);
+            assert(drop(target,join(to,L"bir.txt"),0,onSub)==DROPEFFECT_MOVE);
+            settle(join(inside,L"bir.txt"));
+            assert(waitFor(target,2));
+            // Pressing without moving far must not start a drag.
+            LPARAM press=MAKELPARAM((sub.left+sub.right)/2,(sub.top+sub.bottom)/2);
+            SendMessageW(target.h,WM_LBUTTONDOWN,MK_LBUTTON,press);
+            assert(target.itemPress && target.sel==0);
+            SendMessageW(target.h,WM_MOUSEMOVE,MK_LBUTTON,press+1);
+            SendMessageW(target.h,WM_LBUTTONUP,0,press);
+            assert(!target.itemPress && !target.dragging);
+
+            assert(board.create(L"",false,source,Kind::Photo) && board.createNote(source));
+            Panel& card=*board.widgets[board.widgets.size()-2];
+            Panel& paper=*board.widgets.back();
+            POINTL middle=screen(card,card.width/2,card.height/2);
+            assert(drop(card,join(from,L"iki.txt"),0,middle)==DROPEFFECT_NONE);
+            card.locks=Panel::LockEdit;
+            assert(drop(card,join(from,L"üç.png"),0,middle)==DROPEFFECT_NONE);
+            card.locks=0;
+            assert(drop(card,join(from,L"üç.png"),0,middle)==DROPEFFECT_COPY);
+            assert(card.path==join(from,L"üç.png") && exists(card.path));
+            paper.finishNote();
+            paper.acceptDrop({},L"ilk\nsatır");paper.acceptDrop({},L"son");
+            assert(paper.noteText==L"ilk\r\nsatır\r\nson");
+            paper.acceptDrop({},wstring(size_t(NoteLimit)*2,L'x'));
+            assert(paper.noteText.size()==size_t(NoteLimit));
+            for(int i=0;i<150 && card.photoBusy;++i) waitFor(card,-1,20);
+            while(board.widgets.size()>1) board.remove(board.widgets.back().get());
+            board.retired.clear();
+            for(const auto& f:{join(inside,L"bir.txt"),join(to,L"iki.txt"),join(from,L"iki.txt"),join(from,L"üç.png")})
+                assert(DeleteFileW(f.c_str()));
+            for(const auto& d:{inside,to,from}) assert(RemoveDirectoryW(d.c_str()));
+            puts("PASS: Windows menu, drop to move and copy, subfolders, photos, notes");
         }
         DestroyWindow(board.widgets.front()->h);board.widgets.clear();
         assert(RemoveDirectoryW(child.c_str()));

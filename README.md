@@ -14,7 +14,8 @@ WinFolderView replaces the clutter of desktop icons with widgets. Each one shows
 - Browse and open files without leaving the desktop. Changes in the folder appear on their own.
 - Rest the pointer on a subfolder to look inside it.
 - Icon grid or compact list, with icons from 16 to 96 px.
-- The classic Windows context menu works in the pop-up folder lists.
+- Drag files in and out, just like in File Explorer, or drop them on a subfolder.
+- Right-click a file for the classic Windows menu.
 
 **Sticky notes**
 - Click the paper and write. Text is saved as you type.
@@ -30,6 +31,7 @@ WinFolderView replaces the clutter of desktop icons with widgets. Each one shows
 - Adjustable transparency, with or without background blur, for folders and notes
 - Your own title for every widget: just click it
 - Widgets line up with each other as you move them, and can be locked in place
+- Separate locks for position, size and editing, for one widget or all of them
 - Each widget sits on the desktop, behaves like a normal window, or stays on top
 - Optional start with Windows
 - 11 languages: English, Chinese (Simplified), Hindi, Spanish, Arabic, French, Bengali, Portuguese, Indonesian, Urdu and Turkish
@@ -57,6 +59,8 @@ While the program runs, it hides the regular desktop icons. They come back when 
 | `Ctrl+Shift+N` | Add a sticky note |
 | `Ctrl+Shift+P` | Add photos |
 | `F2` | Change the title or caption |
+| `Ctrl+L` | Lock or unlock the widget |
+| `Ctrl+Shift+L` | Lock or unlock all widgets |
 | `Ctrl+E` | Open the folder in File Explorer |
 | `Ctrl` + mouse wheel | Change the icon size |
 | `Shift` while dropping | Place a widget without aligning it |
@@ -65,7 +69,8 @@ While the program runs, it hides the regular desktop icons. They come back when 
 
 ## Good to know
 
-- Folder widgets are for viewing and opening. Drag and drop is not supported, and hidden and system files are not shown.
+- Dropping a file moves it within the same drive and copies it to another one. Hold `Ctrl` to copy or `Shift` to move.
+- One item can be selected and dragged at a time. Hidden and system files are not shown.
 - Photos are not copied. If you move the file, choose it again.
 - Removing a note widget deletes its text. Removing a folder or photo widget leaves your files alone.
 - Settings and notes are stored in `%LOCALAPPDATA%\WinFolderView\panel.ini`.

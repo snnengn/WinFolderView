@@ -55,12 +55,22 @@ gösterir. Masaüstü modunda widget’lar diğer uygulamaların arkasında kal�
   şeffaf) arasında ayarlayın. “Bulanıklık (blur)” arkadaki görüntüyü
   bulanıklaştırır veya net bırakır. “Tema varsayılanı” ikisini de sıfırlar.
   Yazılar okunaklı kalsın diye arkalarına yumuşak bir gölge eklenir. Her widget kendi ayarını kaydeder.
-• “Widget’ı sabitle” ile konumu ve boyutu kilitleyin. Yeniden taşımak için
-  aynı menüden “Sabitlemeyi kaldır”ı seçin.
+• “Widget’ı sabitle” veya Ctrl+L ile konumu ve boyutu kilitleyin. Yeniden
+  taşımak için “Sabitlemeyi kaldır”ı seçin veya Ctrl+L’ye tekrar basın.
+  “Sabitleme seçenekleri” altında konumu ve boyutu ayrı ayrı kilitleyebilir,
+  yazıların değiştirilmesini ve widget’ın kaldırılmasını engelleyebilir veya
+  tüm widget’ları birlikte sabitleyebilirsiniz (Ctrl+Shift+L). Sabitlenen
+  widget’ta kilit işareti görünür.
 • Geri dönmek için soldaki oka veya Backspace tuşuna basın.
 • Liste ve ızgara arasında geçmek için üç noktanın solundaki düğmeyi kullanın.
-• Ana widget’ta bir öğeye sağ tıklayarak yolunu kopyalayabilir veya
-  Gezgin’de gösterebilirsiniz.
+• Bir dosya veya klasöre sağ tıklayınca Windows’un klasik menüsü açılır.
+  Başlığa veya boş alana sağ tıklayınca widget’ın kendi menüsü açılır.
+• Dosyaları widget’tan Gezgin’e, başka programlara veya başka bir widget’a
+  sürükleyebilirsiniz. Widget’a bırakılan dosya o klasöre, bir alt klasörün
+  üzerine bırakılan dosya onun içine gider. Gezgin’deki gibi aynı sürücüde
+  taşınır, farklı sürücüye kopyalanır. Ctrl kopyalamayı, Shift taşımayı seçer.
+  Fotoğraf kartına bırakılan resim karta yerleşir, post-it’e bırakılan yazı
+  notun sonuna eklenir.
 • Çıkmak için üç nokta menüsünden veya bildirim alanındaki klasör simgesinden
   “Tüm widget’ları kapat” seçeneğini kullanın.
 
@@ -69,6 +79,8 @@ KISAYOLLAR
 Ctrl+N      Yeni klasör widget’ları ekle
 Ctrl+Shift+N  Post-it ekle
 Ctrl+Shift+P  Fotoğraf ekle
+Ctrl+L      Widget’ı sabitle veya çöz
+Ctrl+Shift+L  Tüm widget’ları sabitle veya çöz
 Ctrl+O      Bu widget’ın klasörünü değiştir
 F2          Widget başlığını değiştir
 Ctrl+,      Ayarlar
@@ -117,7 +129,7 @@ için WinFolderView.exe ikinci bir yardımcı işlem olarak da çalışır. Win+
 sanal masaüstü geçişlerinde davranış Windows sürümüne göre değişebilir.
 Kişisel Masaüstü klasörü, ortak masaüstünü ve sanal sistem simgelerini içermez.
 Gizli ve sistem öğeleri gösterilmez. Küçük resim yerine sistem simgeleri
-kullanılır. Dosya silme, taşıma ve sürükleyip bırakma bu sürümde yoktur.
+kullanılır. Aynı anda tek bir öğe seçilip sürüklenebilir.
 
 Her widget açık klasörün doğrudan altındaki değişiklikleri izler.
 Sarı durum göstergesi izleme veya erişim sorununu bildirir. Klasör taşınırsa

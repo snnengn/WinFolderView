@@ -14,7 +14,8 @@ WinFolderView, dağınık masaüstü simgelerinin yerine widget'lar koyar. Her w
 - Masaüstünden ayrılmadan dosyalara göz atın ve açın. Klasördeki değişiklikler kendiliğinden görünür.
 - İçine bakmak için fareyi bir alt klasörün üzerinde bekletin.
 - Simge ızgarası veya kompakt liste, 16–96 piksel arası simgeler.
-- Açılır klasör listelerinde Windows'un klasik sağ tık menüsü çalışır.
+- Dosyaları Gezgin'deki gibi içeri ve dışarı sürükleyin veya bir alt klasörün üzerine bırakın.
+- Bir dosyaya sağ tıklayınca Windows'un klasik menüsü açılır.
 
 **Post-it'ler**
 - Kâğıda tıklayıp yazın. Yazılar siz yazarken kaydedilir.
@@ -30,6 +31,7 @@ WinFolderView, dağınık masaüstü simgelerinin yerine widget'lar koyar. Her w
 - Klasör ve notlarda ayarlanabilir şeffaflık, isteğe bağlı arka plan bulanıklığı
 - Her widget'a kendi başlığınız: üzerine tıklamanız yeterli
 - Taşırken birbirine hizalanan, yerine sabitlenebilen widget'lar
+- Konum, boyut ve düzenleme için ayrı kilitler, tek widget veya hepsi için
 - Masaüstünde duran, normal pencere gibi davranan veya hep üstte kalan widget'lar
 - İsteğe bağlı olarak Windows ile birlikte başlama
 - 11 dil: Türkçe, İngilizce, Çince (basitleştirilmiş), Hintçe, İspanyolca, Arapça, Fransızca, Bengalce, Portekizce, Endonezce ve Urduca
@@ -59,6 +61,8 @@ Ayrıntılı kullanım için [OKU.txt](OKU.txt) dosyasına bakın.
 | `Ctrl+Shift+N` | Post-it ekle |
 | `Ctrl+Shift+P` | Fotoğraf ekle |
 | `F2` | Başlığı veya alt yazıyı değiştir |
+| `Ctrl+L` | Widget'ı sabitle veya çöz |
+| `Ctrl+Shift+L` | Tüm widget'ları sabitle veya çöz |
 | `Ctrl+E` | Klasörü Dosya Gezgini'nde aç |
 | `Ctrl` + fare tekerleği | Simge boyutunu değiştir |
 | Bırakırken `Shift` | Widget'ı hizalamadan yerleştir |
@@ -67,7 +71,8 @@ Ayrıntılı kullanım için [OKU.txt](OKU.txt) dosyasına bakın.
 
 ## Bilmeniz gerekenler
 
-- Klasör widget'ları görüntülemek ve açmak içindir. Sürükleyip bırakma desteklenmez, gizli dosyalar ve sistem dosyaları gösterilmez.
+- Bırakılan dosya aynı sürücüde taşınır, başka sürücüye kopyalanır. Kopyalamak için `Ctrl`, taşımak için `Shift` tuşunu basılı tutun.
+- Aynı anda tek bir öğe seçilip sürüklenebilir. Gizli dosyalar ve sistem dosyaları gösterilmez.
 - Fotoğraflar kopyalanmaz. Dosyayı taşırsanız yeniden seçin.
 - Bir not widget'ını kaldırmak yazısını siler. Klasör veya fotoğraf widget'ını kaldırmak dosyalarınıza dokunmaz.
 - Ayarlar ve notlar `%LOCALAPPDATA%\WinFolderView\panel.ini` dosyasında saklanır.

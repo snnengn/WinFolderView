@@ -38,11 +38,13 @@ constexpr int WidgetGap=16, AlignDistance=12, SpacingDistance=32, FineMove=5;
 constexpr int MinWidth=324, MinHeight=216;
 constexpr int NoteMinWidth=170, NoteMinHeight=130, NoteSize=264, NoteLimit=10000;
 constexpr int PhotoMinSize=140, PhotoSize=300;
+constexpr wchar_t PhotoTypes[]=L"*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.ico";
 constexpr wchar_t ClassName[]=L"WinFolderView.Main.1";
 constexpr wchar_t AppName[]=L"WinFolderView";
 enum Command { Choose=101, Explorer, Refresh, Grid, List, Desktop, Floating, Top, Quit, 
                Open, Reveal, Copy, Up, Menu, Views, Back, AddWidget, RemoveWidget,
-               Pin, Rename, Settings, AddNote, AddPhoto, Tilted, SizeMenu=200, ThemeMenu=300,
+               Pin, Rename, Settings, AddNote, AddPhoto, Tilted,
+               PinPosition, PinSize, LockEditing, PinAll, SizeMenu=200, ThemeMenu=300,
                ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn, NoteColorMenu=600 };
 struct Entry { wstring name; bool dir; };
 struct Result {
@@ -512,6 +514,7 @@ const wchar_t* themeName(Theme theme) {
 }
 
 enum class Kind {Folder,Note,Photo};
+class PanelDropTarget;
 struct Panel;
 struct SettingsWindow;
 struct Board {
@@ -535,6 +538,7 @@ struct Board {
     void remove(Panel* panel);
     void saveLayout();
     void checkDesktop();
+    bool allPinned() const;
     void openSettings(HWND source);
     void loadGeneral();
     void saveGeneral();
@@ -560,7 +564,7 @@ struct Panel {
     HFONT noteFont{};
     RECT noteBox() const {return {u(16),top(),width-u(16),bottom()};}
     bool onNote(POINT p) const {
-        return note && p.y>=top() && p.y<bottom() && !(limit() && p.x>=width-u(14));
+        return note && !locked(LockEdit) && p.y>=top() && p.y<bottom() && !(limit() && p.x>=width-u(14));
     }
     int minWidth() const {return photo?PhotoMinSize:note?NoteMinWidth:MinWidth;}
     int minHeight() const {return photo?PhotoMinSize:note?NoteMinHeight:MinHeight;}
@@ -582,7 +586,7 @@ struct Panel {
     // Only the words are clickable. The rest of the header moves the widget.
     bool onTitle(POINT p) const {
         RECT r=titleBox();
-        if(owner || !PtInRect(&r,p)) return false;
+        if(owner || locked(LockEdit) || !PtInRect(&r,p)) return false;
         if(photo) return true;
         HDC dc=GetDC(h);
         auto old=SelectObject(dc,bold);
@@ -615,7 +619,18 @@ struct Panel {
     wstring path,section=L"Panel";
     vector<wstring> history;
     bool compact=false,busy=true,temporary=false,trayAdded=false,dragScroll=false,tracking=false;
-    bool moving=false,pinned=false;
+    bool moving=false;
+    // Files can be dragged out of and into the widget.
+    PanelDropTarget* dropTarget=nullptr;
+    bool itemPress=false,dragging=false,dropping=false;
+    int dropItem=-1; // the subfolder under the pointer, or the whole widget
+    void enableDrop();
+    void disableDrop();
+    void dragItem(int index);
+    void acceptDrop(const vector<wstring>& files,const wstring& text);
+    enum Lock {LockMove=1,LockSize=2,LockEdit=4,LockPlace=LockMove|LockSize};
+    int locks=0;
+    bool locked(int parts) const {return (locks&parts)==parts;}
     int gridSize=2,listSize=0;
     Panel* owner=nullptr;
     std::unique_ptr<Panel> child;
@@ -821,7 +836,7 @@ struct Panel {
         put(L"X",std::to_wstring(r.left));put(L"Y",std::to_wstring(r.top));
         put(L"W",std::to_wstring(r.right-r.left));put(L"H",std::to_wstring(r.bottom-r.top));
         put(L"List",std::to_wstring(compact));put(L"Mode",std::to_wstring(mode));
-        put(L"Pinned",std::to_wstring(pinned));
+        put(L"Locks",std::to_wstring(locks));
         put(L"Theme",std::to_wstring(theme));
         put(L"Transparency",std::to_wstring(transparency));put(L"Blur",std::to_wstring(blur));
         put(L"GridIcon",std::to_wstring(gridSize));put(L"ListIcon",std::to_wstring(listSize));
@@ -860,7 +875,8 @@ struct Panel {
         if(folder() && path.empty()) path=known(FOLDERID_Desktop);
         if(folder() && path.empty()) path=known(FOLDERID_Profile);
         compact=get(L"List",0)!=0;
-        pinned=get(L"Pinned",0)!=0;
+        // Earlier versions had one switch for position and size.
+        locks=get(L"Locks",get(L"Pinned",0)?LockPlace:0)&(LockPlace|LockEdit);
         int savedTheme=get(L"Theme",Mica);
         theme=savedTheme>=0 && savedTheme<ThemeCount?Theme(savedTheme):Mica;
         if(note) theme=Classic;
@@ -924,6 +940,7 @@ struct Panel {
     }
     void openChild() {
         KillTimer(h,HoverTimer);
+        if(dragging || dropping) return;
         const Board* shared=rootPanel()->board;
         if(shared && !shared->hoverLists) return;
         POINT cursor{};
@@ -1043,7 +1060,7 @@ struct Panel {
                 // The button appears only while the pointer is over the photo.
                 int state=!tracking || titlePress?0:button==Menu?2:1;
                 drawPhotoCard(pixels,width,height,dpi,photoTilt,photoImage.get(),customTitle,
-                    tr(photoBusy?Text::Loading:Text::PhotoMissing),state);
+                    tr(photoBusy?Text::Loading:Text::PhotoMissing),state,locks!=0);
             } else {
                 paint(buffer,pixels);
                 GdiFlush();
@@ -1099,8 +1116,8 @@ struct Panel {
         for(int i=first;i<count();++i) {
             RECT r=box(i);if(r.top>=bottom())break;
             auto& f=model.files[i];
-            if(i==sel || i==hover || i==expanded)
-                tile(dc,{r.left+u(2),r.top+u(1),r.right-u(2),r.bottom-u(1)},i==sel);
+            if(i==sel || i==hover || i==expanded || i==dropItem)
+                tile(dc,{r.left+u(2),r.top+u(1),r.right-u(2),r.bottom-u(1)},i==sel || i==dropItem);
             int size=u(iconSize());
             int x=compact?r.left+u(owner && opensLeft?24:12):(r.left+r.right-size)/2;
             int y=r.top+u(10);
@@ -1133,15 +1150,22 @@ struct Panel {
         }
         RestoreDC(dc,saved);
         if(limit()>0) roundBox(dc,thumb(),c.dim,u(4));
+        if(dropping && dropItem<0) {
+            const RECT r{u(6),top()-u(4),width-u(6),bottom()};
+            fill(dc,{r.left,r.top,r.right,r.top+u(2)},c.accent);fill(dc,{r.left,r.bottom-u(2),r.right,r.bottom},c.accent);
+            fill(dc,{r.left,r.top,r.left+u(2),r.bottom},c.accent);fill(dc,{r.right-u(2),r.top,r.right,r.bottom},c.accent);
+        }
     }
     void paintStatus(HDC dc) {
         const auto& c=colors();
         int cy=height-u(14);
         if(!note) paintFolderStatus(dc,cy);
-        if(pinned) {
-            label(dc,symbol,L"\xE72E",{width-u(22),cy-u(12),width-u(2),cy+u(12)},c.accent);
-            return;
+        // The padlock takes the resize grip's place, or stands next to it.
+        if(locks) {
+            int right=width-u(locked(LockSize)?2:20);
+            label(dc,symbol,L"\xE72E",{right-u(20),cy-u(12),right,cy+u(12)},c.accent);
         }
+        if(locked(LockSize)) return;
         for(int i=0;i<3;i++) for(int j=0;j<3-i;j++) {
             int x=width-u(6+4*i),y=height-u(6+4*j);
             fill(dc,{x,y,x+u(2),y+u(2)},c.dim);
@@ -1157,7 +1181,7 @@ struct Panel {
         if(sel>=0) msg+=L"   /   "+model.files[sel].name;
         label(dc,miniSize,msg,{u(31),cy-u(12),width-u(105),cy+u(12)},c.dim);
         label(dc,miniSize,tr(mode==Desktop?Text::StatusDesktop:mode==Top?Text::StatusTop:Text::StatusWindow),
-            {width-u(103),cy-u(12),width-u(24),cy+u(12)},c.dim,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+            {width-u(103),cy-u(12),width-u(locks && !locked(LockSize)?42:24),cy+u(12)},c.dim,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
     }
 
     void placeAfter(HWND preceding) {
@@ -1198,7 +1222,7 @@ struct Panel {
         photoImage=std::move(image);
         photoBusy=false;
         paintAgain();
-        if(!std::exchange(fitPhoto,false) || !photoImage) return;
+        if(!std::exchange(fitPhoto,false) || !photoImage || locked(LockSize)) return;
         SIZE size=photoWindowSize(*photoImage,dpi,photoTilt);
         RECT r{};
         GetWindowRect(h,&r);
@@ -1213,7 +1237,7 @@ struct Panel {
         Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
         if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) return;
         COMDLG_FILTERSPEC filter{tr(Text::Photos),
-            L"*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.ico"};
+            PhotoTypes};
         dialog->SetFileTypes(1,&filter);
         DWORD opts=0;dialog->GetOptions(&opts);
         dialog->SetOptions(opts|FOS_FORCEFILESYSTEM|FOS_FILEMUSTEXIST|FOS_DONTADDTORECENT|(add?FOS_ALLOWMULTISELECT:0));
@@ -1275,7 +1299,7 @@ struct Panel {
         return DefSubclassProc(edit,msg,wp,lp);
     }
     void editTitle() {
-        if(owner || titleEdit) return;
+        if(owner || titleEdit || locked(LockEdit)) return;
         // A separate opaque window: child controls lose their alpha on glass.
         RECT r=titleBox();
         MapWindowPoints(h,nullptr,reinterpret_cast<POINT*>(&r),2);
@@ -1331,7 +1355,7 @@ struct Panel {
         return DefSubclassProc(edit,msg,wp,lp);
     }
     void editNote(const POINT* at=nullptr) {
-        if(!note || noteEdit) return;
+        if(!note || noteEdit || locked(LockEdit)) return;
         RECT r=noteBox();
         r.right=width-u(4);
         POINT corner{r.left,r.top};
@@ -1385,6 +1409,7 @@ struct Panel {
             applySurface();
             paintAgain();save();return;
         }
+        if(locked(LockEdit) && (command==Choose || command==RemoveWidget)) return;
         if(photo) {
             if(command>=SizeMenu) return;
             switch(command) {
@@ -1454,7 +1479,19 @@ struct Panel {
             board->remove(this);return;
         case Rename: editTitle();return;
         case Settings: if(board && !board->ini.empty()) board->openSettings(h);return;
-        case Pin: pinned=!pinned;paintAgain();break;
+        case Pin: locks=locked(LockPlace)?locks&~LockPlace:locks|LockPlace;paintAgain();break;
+        case PinPosition: locks^=LockMove;paintAgain();break;
+        case PinSize: locks^=LockSize;paintAgain();break;
+        case LockEditing: locks^=LockEdit;paintAgain();break;
+        case PinAll: {
+            if(!board) return;
+            const bool release=board->allPinned();
+            for(auto& widget:board->widgets) {
+                widget->locks=release?widget->locks&~LockPlace:widget->locks|LockPlace;
+                widget->paintAgain();widget->save();
+            }
+            return;
+        }
         case Open: case Explorer:
             if(command==Explorer) target=path;
             else if(target.empty())break;
@@ -1493,11 +1530,9 @@ struct Panel {
         }
         save();
     }
-    void popup(POINT pt,bool file) {
+    void popup(POINT pt) {
         closeChild();
         HMENU m=CreatePopupMenu();
-        wstring target;
-        bool dir=false;
         auto item=[](HMENU menu,int id,const wstring& name,bool checked) {
             AppendMenuW(menu,MF_STRING|(checked?MF_CHECKED:0),id,name.c_str());
         };
@@ -1508,10 +1543,6 @@ struct Panel {
             AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(menu),tr(name));
         };
         auto sep=[&]{AppendMenuW(m,MF_SEPARATOR,0,nullptr);};
-        if(file && sel>=0 && sel<count()) {
-            target=join(path,model.files[sel].name);dir=model.files[sel].dir;
-            add(Open,Text::Open,L"Enter");add(Reveal,Text::Reveal);add(Copy,Text::CopyPath,L"Ctrl+C");sep();
-        }
         add(AddWidget,Text::AddWidget,L"Ctrl+N");
         add(AddNote,Text::AddNote,L"Ctrl+Shift+N");
         add(AddPhoto,Text::AddPhoto,L"Ctrl+Shift+P");
@@ -1566,7 +1597,17 @@ struct Panel {
         submenu(blurs,Text::Blur);
         }
         sep();
-        add(Pin,pinned?Text::Unpin:Text::Pin,L"",pinned);
+        add(Pin,locked(LockPlace)?Text::Unpin:Text::Pin,L"Ctrl+L",locked(LockPlace));
+        HMENU pins=CreatePopupMenu();
+        item(pins,PinPosition,tr(Text::PinPosition),locked(LockMove));
+        item(pins,PinSize,tr(Text::PinSize),locked(LockSize));
+        item(pins,LockEditing,tr(Text::LockEditing),locked(LockEdit));
+        if(board && board->widgets.size()>1) {
+            AppendMenuW(pins,MF_SEPARATOR,0,nullptr);
+            item(pins,PinAll,tr(board->allPinned()?Text::UnpinAll:Text::PinAll)+wstring(L"\tCtrl+Shift+L"),false);
+        }
+        submenu(pins,Text::PinOptions);
+        if(locked(LockEdit)) for(UINT id:{Choose,Rename,RemoveWidget}) EnableMenuItem(m,id,MF_BYCOMMAND|MF_GRAYED);
         add(Desktop,Text::DesktopMode,L"",mode==Desktop);
         add(Floating,Text::NormalWindow,L"",mode==Floating);add(Top,Text::AlwaysOnTop,L"",mode==Top);sep();
         if(board && !board->ini.empty()) add(Settings,Text::SettingsMenu,L"Ctrl+,");
@@ -1574,7 +1615,7 @@ struct Panel {
         SetForegroundWindow(h);
         int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY|(rightToLeft()?TPM_LAYOUTRTL:0),pt.x,pt.y,0,h,nullptr);
         DestroyMenu(m);PostMessageW(h,WM_NULL,0,0);
-        if(id) execute(id,target,dir);
+        if(id) execute(id);
     }
     LRESULT handle(UINT msg,WPARAM wp,LPARAM lp) {
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
@@ -1587,6 +1628,7 @@ struct Panel {
             int round=2;
             DwmSetWindowAttribute(h,33,&round,sizeof(round));
             applySurface();
+            if(!owner) enableDrop();
             if(note) {busy=false;return 0;}
             if(photo) {busy=false;loadPhoto();return 0;}
             directory.start(h);icons.start(h);
@@ -1640,7 +1682,9 @@ struct Panel {
             }
             break;
         case WM_SYSCOMMAND:
-            if(pinned && ((wp&0xfff0)==SC_MOVE || (wp&0xfff0)==SC_SIZE || (wp&0xfff0)==SC_MAXIMIZE)) return 0;
+            if((wp&0xfff0)==SC_MOVE && locked(LockMove)) return 0;
+            if((wp&0xfff0)==SC_SIZE && locked(LockSize)) return 0;
+            if((wp&0xfff0)==SC_MAXIMIZE && (locks&LockPlace)) return 0;
             if(mode==Desktop && ((wp&0xfff0)==SC_MINIMIZE || (wp&0xfff0)==SC_MAXIMIZE))return 0;
             break;
         case WM_SIZE:
@@ -1660,21 +1704,23 @@ struct Panel {
         case WM_NCCALCSIZE:return 0;
         case WM_NCACTIVATE:return TRUE;
         case WM_NCHITTEST: {
-            if(pinned || owner) return HTCLIENT;
+            if(owner) return HTCLIENT;
             ScreenToClient(h,&p);
-            if(photo) {
+            if(photo && !locked(LockSize)) {
                 // The paper's edge is inside the window, so widen the handles.
                 const RECT paper=photoLayout().paper;
                 bool west=p.x<paper.left+u(4),east=p.x>=paper.right-u(4),south=p.y>=paper.bottom-u(4);
                 if(south) return west?HTBOTTOMLEFT:east?HTBOTTOMRIGHT:HTBOTTOM;
                 return west?HTLEFT:east?HTRIGHT:HTCLIENT;
             }
-            bool l=p.x<u(5),r=p.x>=width-u(5),t=p.y<u(5),b=p.y>=height-u(5);
-            if(p.x>=width-u(16)&&p.y>=height-u(16))return HTBOTTOMRIGHT;
-            if(t)return l?HTTOPLEFT:r?HTTOPRIGHT:HTTOP;
-            if(b)return l?HTBOTTOMLEFT:r?HTBOTTOMRIGHT:HTBOTTOM;
-            if(l||r)return l?HTLEFT:HTRIGHT;
-            if(p.y<top()&&control(p)<0&&!onTitle(p))return HTCAPTION;
+            if(!locked(LockSize)) {
+                bool l=p.x<u(5),r=p.x>=width-u(5),t=p.y<u(5),b=p.y>=height-u(5);
+                if(p.x>=width-u(16)&&p.y>=height-u(16))return HTBOTTOMRIGHT;
+                if(t)return l?HTTOPLEFT:r?HTTOPRIGHT:HTTOP;
+                if(b)return l?HTBOTTOMLEFT:r?HTBOTTOMRIGHT:HTBOTTOM;
+                if(l||r)return l?HTLEFT:HTRIGHT;
+            }
+            if(!photo&&!locked(LockMove)&&p.y<top()&&control(p)<0&&!onTitle(p))return HTCAPTION;
             return HTCLIENT;
         }
         case WM_ENTERSIZEMOVE:
@@ -1718,14 +1764,17 @@ struct Panel {
                 return 0;
             }
             int id=control(p);
-            if(id==Menu){POINT pt{width-u(44),u(44)};ClientToScreen(h,&pt);popup(pt,false);}
+            if(id==Menu){POINT pt{width-u(44),u(44)};ClientToScreen(h,&pt);popup(pt);}
             else if(id>0)execute(id);
             else if(limit() && p.x>=width-u(14) && p.y>=top() && p.y<bottom()) {
                 RECT r=thumb();
                 if(p.y>=r.top && p.y<r.bottom) {dragScroll=true;grab=p.y-r.top;SetCapture(h);}
                 else setScroll(scroll+(p.y<r.top?-view():view()));
             } else if(onNote(p)) editNote(&p);
-            else {sel=hit(p);paintAgain();}
+            else {
+                sel=hit(p);paintAgain();
+                if(sel>=0) {itemPress=true;pressPoint=p;SetCapture(h);}
+            }
             return 0;
         }
         case WM_LBUTTONDBLCLK:
@@ -1745,17 +1794,25 @@ struct Panel {
                 else if(photo && !photoImage && !photoBusy) execute(Choose);
                 return 0;
             }
+            if(itemPress){itemPress=false;ReleaseCapture();}
             if(dragScroll){dragScroll=false;ReleaseCapture();}return 0;
-        case WM_CAPTURECHANGED:dragScroll=titlePress=false;return 0;
+        case WM_CAPTURECHANGED:dragScroll=titlePress=itemPress=false;return 0;
         case WM_MOUSEMOVE: {
             if(titlePress) {
                 if(std::abs(p.x-pressPoint.x)<=GetSystemMetrics(SM_CXDRAG) &&
                    std::abs(p.y-pressPoint.y)<=GetSystemMetrics(SM_CYDRAG)) return 0;
                 titlePress=false;ReleaseCapture();
-                if(pinned) return 0;
+                if(locked(LockMove)) return 0;
                 POINT start=pressPoint;
                 ClientToScreen(h,&start);
                 SendMessageW(h,WM_NCLBUTTONDOWN,HTCAPTION,MAKELPARAM(start.x,start.y));
+                return 0;
+            }
+            if(itemPress) {
+                if(std::abs(p.x-pressPoint.x)<=GetSystemMetrics(SM_CXDRAG) &&
+                   std::abs(p.y-pressPoint.y)<=GetSystemMetrics(SM_CYDRAG)) return 0;
+                itemPress=false;ReleaseCapture();
+                if(hit(pressPoint)==sel) dragItem(sel);
                 return 0;
             }
             if(dragScroll) {
@@ -1790,8 +1847,18 @@ struct Panel {
         case ShowShellMenu:showShellMenu(p);return 0;
         case WM_CONTEXTMENU: {
             if(owner) {requestShellMenu(p);return 0;}
-            if(p.x==-1 && p.y==-1) {p={u(32),u(54)};ClientToScreen(h,&p);popup(p,sel>=0);}
-            else {POINT local=p;ScreenToClient(h,&local);sel=hit(local);paintAgain();popup(p,sel>=0);}
+            if(p.x==-1 && p.y==-1 && sel>=0) {
+                focus(sel);
+                RECT r=box(sel);
+                p={(r.left+r.right)/2,(r.top+r.bottom)/2};
+                ClientToScreen(h,&p);
+            }
+            // Files and folders get the Windows menu, the rest the widget's own.
+            POINT over=p;
+            ScreenToClient(h,&over);
+            if(!(p.x==-1 && p.y==-1) && hit(over)>=0) {requestShellMenu(p);return 0;}
+            if(p.x==-1 && p.y==-1) {p={u(32),u(54)};ClientToScreen(h,&p);popup(p);}
+            else {POINT local=p;ScreenToClient(h,&local);sel=hit(local);paintAgain();popup(p);}
             return 0;
         }
         case WM_SYSKEYDOWN:
@@ -1801,6 +1868,7 @@ struct Panel {
             if(GetKeyState(VK_CONTROL)&0x8000) {
                 if(wp=='N')execute(GetKeyState(VK_SHIFT)&0x8000?AddNote:AddWidget);
                 if(wp=='P' && (GetKeyState(VK_SHIFT)&0x8000))execute(AddPhoto);
+                if(wp=='L')execute(GetKeyState(VK_SHIFT)&0x8000?PinAll:Pin);
                 if(wp==VK_OEM_COMMA)execute(Settings);
                 if(wp=='O')execute(Choose);
                 if(wp=='E')execute(Explorer);
@@ -1828,7 +1896,7 @@ struct Panel {
             if(lp==WM_RBUTTONUP||lp==WM_LBUTTONUP) {
                 POINT pt;GetCursorPos(&pt);
                 if(IsIconic(h)||!IsWindowVisible(h)) ShowWindow(h,SW_SHOWNOACTIVATE);
-                popup(pt,false);
+                popup(pt);
             }
             return 0;
         case WM_QUERYENDSESSION:save();return TRUE;
@@ -1838,6 +1906,7 @@ struct Panel {
             else DestroyWindow(h);
             return 0;
         case WM_DESTROY:
+            disableDrop();
             titleEdit=noteEdit=nullptr;
             KillTimer(h,NoteTimer);
             closeChild();
@@ -1858,9 +1927,14 @@ struct Panel {
 };
 
 #include "settings.h"
+#include "dragdrop.h"
 
 wstring sectionName(size_t index) {
     return index==0?L"Panel":L"Panel"+std::to_wstring(index+1);
+}
+
+bool Board::allPinned() const {
+    return std::all_of(widgets.begin(),widgets.end(),[](const auto& p){return p->locked(Panel::LockPlace);});
 }
 
 bool Board::createNote(HWND source) {

@@ -105,6 +105,12 @@ enum class Text {
     PhotoMissing,
     Tilted,
     Photos,
+    PinOptions,
+    PinPosition,
+    PinSize,
+    LockEditing,
+    PinAll,
+    UnpinAll,
     Count
 };
 
@@ -1148,6 +1154,84 @@ constexpr const wchar_t* translations[int(Text::Count)][LanguageCount]={
         L"Fotos",
         L"Foto",
         L"تصاویر"
+    },
+    { // PinOptions
+        L"Sabitleme seçenekleri",
+        L"Lock options",
+        L"锁定选项",
+        L"लॉक विकल्प",
+        L"Opciones de bloqueo",
+        L"خيارات التثبيت",
+        L"Options de verrouillage",
+        L"লকের বিকল্প",
+        L"Opções de bloqueio",
+        L"Opsi kunci",
+        L"لاک کے اختیارات"
+    },
+    { // PinPosition
+        L"Konumu sabitle",
+        L"Lock position",
+        L"锁定位置",
+        L"स्थान लॉक करें",
+        L"Bloquear posición",
+        L"تثبيت الموضع",
+        L"Verrouiller la position",
+        L"অবস্থান লক করুন",
+        L"Bloquear posição",
+        L"Kunci posisi",
+        L"جگہ لاک کریں"
+    },
+    { // PinSize
+        L"Boyutu sabitle",
+        L"Lock size",
+        L"锁定大小",
+        L"आकार लॉक करें",
+        L"Bloquear tamaño",
+        L"تثبيت الحجم",
+        L"Verrouiller la taille",
+        L"আকার লক করুন",
+        L"Bloquear tamanho",
+        L"Kunci ukuran",
+        L"سائز لاک کریں"
+    },
+    { // LockEditing
+        L"Düzenlemeyi ve kaldırmayı kilitle",
+        L"Lock editing and removal",
+        L"锁定编辑和移除",
+        L"बदलाव और हटाना लॉक करें",
+        L"Bloquear edición y eliminación",
+        L"قفل التحرير والإزالة",
+        L"Verrouiller la modification et la suppression",
+        L"সম্পাদনা ও সরানো লক করুন",
+        L"Bloquear edição e remoção",
+        L"Kunci pengeditan dan penghapusan",
+        L"ترمیم اور ہٹانا لاک کریں"
+    },
+    { // PinAll
+        L"Tüm widget’ları sabitle",
+        L"Lock all widgets",
+        L"锁定所有小组件",
+        L"सभी विजेट लॉक करें",
+        L"Bloquear todos los widgets",
+        L"تثبيت جميع الأدوات",
+        L"Verrouiller tous les widgets",
+        L"সব উইজেট লক করুন",
+        L"Bloquear todos os widgets",
+        L"Kunci semua widget",
+        L"تمام ویجیٹس لاک کریں"
+    },
+    { // UnpinAll
+        L"Tüm sabitlemeleri kaldır",
+        L"Unlock all widgets",
+        L"解锁所有小组件",
+        L"सभी विजेट अनलॉक करें",
+        L"Desbloquear todos los widgets",
+        L"إلغاء تثبيت جميع الأدوات",
+        L"Déverrouiller tous les widgets",
+        L"সব উইজেট আনলক করুন",
+        L"Desbloquear todos os widgets",
+        L"Buka kunci semua widget",
+        L"تمام ویجیٹس ان لاک کریں"
     }
 };
 
