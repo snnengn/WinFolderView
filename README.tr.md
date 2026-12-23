@@ -35,6 +35,7 @@ WinFolderView çalışırken normal masaüstü simgelerini gizler. Kapattığın
 ### Klasörler
 
 - **Güncel içerik.** Masaüstünden ayrılmadan dosyalara göz atın ve açın. Bir alt klasörün içine bakmak için fareyi üzerinde bekletin.
+- **Kolay geri dönüş.** Widget içinde alt klasörlere girdikten sonra ev düğmesi, eklediğiniz klasöre geri döndürür.
 - **İki görünüm.** Simge ızgarası veya tarih ve boyut gösteren liste. Simgeler 16 ile 96 piksel arasında ayarlanır.
 - **Klasör boyutları.** Arka planda hesaplanır, her görünüm için ayrı açılıp kapatılır.
 - **Sıralama.** Ada, tarihe, boyuta veya türe göre. Her widget kendi sıralamasını hatırlar.
@@ -74,6 +75,7 @@ Almanca, Arapça, Bengalce, Çince (basitleştirilmiş), Endonezce, Farsça, Fel
 | `F2` | Başlığı veya alt yazıyı değiştir |
 | `Backspace` | Geri dön |
 | `Alt+↑` | Üst klasöre çık |
+| `Alt+Home` | Widget'ın kendi klasörüne dön |
 | `F5` | Yenile ve klasör boyutlarını yeniden hesapla |
 | `Ctrl+A` | Tümünü seç |
 | `Ctrl+C` | Seçili öğelerin yollarını kopyala |
@@ -83,7 +85,7 @@ Almanca, Arapça, Bengalce, Çince (basitleştirilmiş), Endonezce, Farsça, Fel
 | `Ctrl+Shift+L` | Tüm widget'ları sabitle veya çöz |
 | Widget'ı bırakırken `Shift` | Hizalamadan yerleştir |
 | `Ctrl+,` | Ayarlar |
-| `Alt+F4` | Tüm widget'ları kapat |
+| `Alt+F4` | Uygulamadan çık |
 
 ## Bilmeniz gerekenler
 

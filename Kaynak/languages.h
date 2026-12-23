@@ -134,6 +134,7 @@ enum class Text {
     ShowSizes,
     ListSizeOption,
     GridSizeOption,
+    GoHome,
     Count
 };
 
@@ -1151,27 +1152,27 @@ constexpr const wchar_t* translations[int(Text::Count)][LanguageCount]={
         L"Налаштування…"
     },
     { // Quit
-        L"Tüm widget’ları kapat",
-        L"Close all widgets",
-        L"关闭所有小组件",
-        L"सभी विजेट बंद करें",
-        L"Cerrar todos los widgets",
-        L"إغلاق جميع الأدوات",
-        L"Fermer tous les widgets",
-        L"সব উইজেট বন্ধ করুন",
-        L"Fechar todos os widgets",
-        L"Tutup semua widget",
-        L"تمام ویجیٹس بند کریں",
-        L"Alle Widgets schließen",
-        L"Закрыть все виджеты",
-        L"すべてのウィジェットを閉じる",
-        L"모든 위젯 닫기",
-        L"Chiudi tutti i widget",
-        L"Đóng tất cả widget",
-        L"Zamknij wszystkie widżety",
-        L"Alle widgets sluiten",
-        L"بستن همهٔ ابزارک‌ها",
-        L"Закрити всі віджети"
+        L"Uygulamadan çık",
+        L"Exit app",
+        L"退出应用",
+        L"ऐप से बाहर निकलें",
+        L"Salir de la aplicación",
+        L"الخروج من التطبيق",
+        L"Quitter l’application",
+        L"অ্যাপ থেকে বের হন",
+        L"Sair do aplicativo",
+        L"Keluar dari aplikasi",
+        L"ایپ سے باہر نکلیں",
+        L"App beenden",
+        L"Выйти из приложения",
+        L"アプリを終了",
+        L"앱 종료",
+        L"Esci dall’app",
+        L"Thoát ứng dụng",
+        L"Zamknij aplikację",
+        L"App afsluiten",
+        L"خروج از برنامه",
+        L"Вийти з програми"
     },
     { // Classic
         L"Klasik",
@@ -2414,6 +2415,29 @@ constexpr const wchar_t* translations[int(Text::Count)][LanguageCount]={
         L"Grootte van bestanden en mappen tonen in het raster",
         L"نمایش اندازهٔ فایل‌ها و پوشه‌ها در شبکهٔ نمادها",
         L"Показувати розмір файлів і папок у сітці"
+    },
+    { // GoHome
+        L"Widget’ın klasörüne dön",
+        L"Back to the widget’s folder",
+        L"返回小组件的文件夹",
+        L"विजेट के फ़ोल्डर पर लौटें",
+        L"Volver a la carpeta del widget",
+        L"العودة إلى مجلد الأداة",
+        L"Revenir au dossier du widget",
+        L"উইজেটের ফোল্ডারে ফিরুন",
+        L"Voltar à pasta do widget",
+        L"Kembali ke folder widget",
+        L"ویجیٹ کے فولڈر پر واپس جائیں",
+        L"Zurück zum Ordner des Widgets",
+        L"Вернуться в папку виджета",
+        L"ウィジェットのフォルダーに戻る",
+        L"위젯의 폴더로 돌아가기",
+        L"Torna alla cartella del widget",
+        L"Quay lại thư mục của widget",
+        L"Wróć do folderu widżetu",
+        L"Terug naar de map van de widget",
+        L"بازگشت به پوشهٔ ابزارک",
+        L"Повернутися до папки віджета"
     }
 };
 

@@ -77,6 +77,8 @@ class ThemeSurface {
     // This frame's background: the tint with the glass shapes on it. Pixels
     // that still match it when the frame is done stay translucent.
     std::vector<DWORD> plain;
+    // What those pixels show over the live backdrop, with their own alpha.
+    std::vector<DWORD> seen;
     // Text is kept apart from the background so its edges stay smooth over
     // any backdrop: colour with coverage, and a soft contrasting shadow.
     std::vector<DWORD> ink;
@@ -198,7 +200,7 @@ public:
     void background(DWORD* pixels,int w,int ht,int scale) {
         if(tint.empty() || width!=w || height!=ht || dpi!=scale) build(w,ht,scale);
         std::copy(tint.begin(),tint.end(),pixels);
-        plain=tint;
+        plain=seen=tint;
         ink.assign(transparency==ThemeDefault && theme!=LiquidGlass?0:tint.size(),0);
         shadow.assign(ink.size(),0);
     }
@@ -258,6 +260,41 @@ public:
         }
         return true;
     }
+    // A square premultiplied picture. Its soft edges stay translucent, so no
+    // dark outline appears around it over the live backdrop.
+    bool image(HDC dc,int left,int top,int size,const std::vector<DWORD>& source) {
+        DIBSECTION dib{};
+        if(plain.empty() || source.size()!=size_t(size)*size ||
+           GetObjectW(GetCurrentObject(dc,OBJ_BITMAP),sizeof dib,&dib)!=sizeof dib ||
+           !dib.dsBm.bmBits || dib.dsBm.bmHeight!=height || dib.dsBm.bmWidth!=width || dib.dsBm.bmBitsPixel!=32)
+            return false;
+        RECT clip{},area{left,top,left+size,top+size};
+        const RECT window{0,0,width,height};
+        GetClipBox(dc,&clip);
+        if(!IntersectRect(&clip,&clip,&window) || !IntersectRect(&clip,&clip,&area)) return true;
+        GdiFlush();
+        auto pixels=static_cast<DWORD*>(dib.dsBm.bmBits);
+        for(int y=clip.top;y<clip.bottom;++y) for(int x=clip.left;x<clip.right;++x) {
+            const DWORD from=source[size_t(y-top)*size+(x-left)];
+            const double cover=(from>>24)/255.0;
+            if(!(from>>24)) continue;
+            const size_t at=size_t(y)*width+x;
+            const DWORD back=pixels[at],under=seen[at];
+            const bool untouched=back==plain[at];
+            const double behind=(under>>24)/255.0*(1-cover),alpha=cover+behind;
+            auto solid=[&](int shift) {return ((from>>shift)&255)+((back>>shift)&255)*(1-cover);};
+            auto live=[&](int shift) {return (((from>>shift)&255)+((under>>shift)&255)*behind)/alpha;};
+            pixels[at]=color(solid(16),solid(8),solid(0),untouched?255*alpha:255);
+            if(!untouched) {
+                // Whatever was drawn here before is opaque.
+                plain[at]=~pixels[at];
+                continue;
+            }
+            plain[at]=pixels[at];
+            seen[at]=color(live(16),live(8),live(0),255*alpha);
+        }
+        return true;
+    }
     // A translucent white area, used for faint lines in the Mica theme.
     bool veil(HDC dc,RECT r,double strength) {
         DIBSECTION dib{};
@@ -274,7 +311,7 @@ public:
             auto& behind=plain[size_t(y)*width+x];
             auto mix=[&](int shift) {const double value=(pixel>>shift)&255;return value+(255-value)*strength;};
             const DWORD result=color(mix(16),mix(8),mix(0),mix(24));
-            if(pixel==behind) behind=result;
+            if(pixel==behind) behind=seen[size_t(y)*width+x]=result;
             pixel=result;
         }
         return true;
@@ -317,7 +354,7 @@ public:
             }
             const DWORD result=color(red,green,blue,alpha);
             auto& behind=plain[size_t(y)*width+x];
-            if(pixel==behind) behind=result;
+            if(pixel==behind) behind=seen[size_t(y)*width+x]=result;
             pixel=result;
         }
         return true;
@@ -373,6 +410,7 @@ public:
                 pixels[i]=pixel|0xff000000;
                 continue;
             }
+            pixel=seen[i];
             DWORD a=pixel>>24;
             DWORD red=((pixel>>16)&255)*a/255;
             DWORD green=((pixel>>8)&255)*a/255;

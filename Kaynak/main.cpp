@@ -57,7 +57,7 @@ enum Command { Choose=101, Explorer, Refresh, Grid, List, Desktop, Floating, Top
                Pin, Rename, Settings, AddNote, AddPhoto, Tilted,
                PinPosition, PinSize, LockEditing, PinAll, SelectAll, SizeMenu=200, ThemeMenu=300,
                ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn, NoteColorMenu=600,
-               SortMenu=700, SortUp=710, SortDown, ColumnMenu=720, ShowSizes=730 };
+               SortMenu=700, SortUp=710, SortDown, ColumnMenu=720, ShowSizes=730, GoHome };
 enum SortKey { ByName, ByDate, BySize, ByType, SortKeyCount };
 struct Entry {
     wstring name;
@@ -334,6 +334,39 @@ class IconCache {
     std::unordered_map<wstring,int> loaded;
     HIMAGELIST large{},miniSize{};
     IImageList* extraLarge=nullptr;
+    std::unordered_map<wstring,vector<DWORD>> pictures; // used by the window's thread only
+    // Draws on black and on white. The difference gives every pixel's alpha,
+    // also for old icons that only have a mask.
+    template<class Draw>
+    static vector<DWORD> picture(int size,Draw draw) {
+        const size_t count=size_t(size)*size;
+        vector<DWORD> result;
+        BITMAPINFO info{};
+        auto& header=info.bmiHeader;
+        header.biSize=sizeof header;header.biWidth=size;header.biHeight=-size;
+        header.biPlanes=1;header.biBitCount=32;
+        void* bits=nullptr;
+        HDC dc=CreateCompatibleDC(nullptr);
+        HBITMAP bitmap=dc?CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0):nullptr;
+        if(bitmap) {
+            auto old=SelectObject(dc,bitmap);
+            auto pixels=static_cast<DWORD*>(bits);
+            draw(dc);GdiFlush();
+            result.assign(pixels,pixels+count);
+            std::fill(pixels,pixels+count,0xffffffff);
+            draw(dc);GdiFlush();
+            for(size_t i=0;i<count;++i) {
+                const int black=int((result[i]>>8)&255),white=int((pixels[i]>>8)&255);
+                const int alpha=std::clamp(255-(white-black),0,255);
+                DWORD value=DWORD(alpha)<<24;
+                for(int shift:{0,8,16}) value|=std::min(DWORD(alpha),(result[i]>>shift)&255)<<shift;
+                result[i]=value;
+            }
+            SelectObject(dc,old);DeleteObject(bitmap);
+        }
+        if(dc) DeleteDC(dc);
+        return result;
+    }
     void run(HWND hwnd) {
         HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         while(WaitForSingleObject(wake,INFINITE)==WAIT_OBJECT_0) {
@@ -380,7 +413,7 @@ class IconCache {
     }
 public:
     void start(HWND h) {thread=std::thread([this,h]{run(h);});}
-    void draw(HDC dc,int x,int y,int size,const wstring& base,const Entry& item) {
+    void draw(HDC dc,ThemeSurface& surface,int x,int y,int size,const wstring& base,const Entry& item) {
         wstring ext=PathFindExtensionW(item.name.c_str());
         if(!ext.empty()) CharLowerBuffW(ext.data(),DWORD(ext.size()));
         bool special=!item.dir && (ext==L".exe"||ext==L".lnk"||ext==L".ico");
@@ -401,6 +434,15 @@ public:
             index=it->second; list=size<=16?miniSize:large;
         }
         if(!list || index<0) return;
+        const wstring name=std::to_wstring(size)+key;
+        auto found=pictures.find(name);
+        if(found==pictures.end()) {
+            if(pictures.size()>=512) pictures.clear();
+            found=pictures.emplace(name,picture(size,[&](HDC target) {drawIcon(target,0,0,size,list,index);})).first;
+        }
+        if(!surface.image(dc,x,y,size,found->second)) drawIcon(dc,x,y,size,list,index);
+    }
+    void drawIcon(HDC dc,int x,int y,int size,HIMAGELIST list,int index) {
         int cx=0,cy=0;
         ImageList_GetIconSize(list,&cx,&cy);
         if(size==cx && size==cy) {
@@ -654,7 +696,7 @@ struct Panel {
     wstring heading() const {return customTitle.empty() && !photo?note?wstring(tr(Text::Note)):title(path):customTitle;}
     RECT titleBox() const {
         if(photo) return photoLayout().caption;
-        return {u(16),u(note?5:11),action(note?Menu:Views).left-u(6),u(note?37:43)};
+        return {u(16),u(note?5:11),action(note?Menu:away()?GoHome:Views).left-u(6),u(note?37:43)};
     }
     // Only the words are clickable. The rest of the header moves the widget.
     bool onTitle(POINT p) const {
@@ -809,6 +851,8 @@ struct Panel {
     Result model;
     Board* board=nullptr;
     wstring path,section=L"Panel";
+    wstring home; // the folder this widget was made for
+    bool away() const {return folder() && !owner && !home.empty() && _wcsicmp(home.c_str(),path.c_str())!=0;}
     vector<wstring> history;
     bool compact=false,busy=true,temporary=false,trayAdded=false,dragScroll=false,tracking=false;
     bool moving=false;
@@ -1110,7 +1154,7 @@ struct Panel {
     RECT action(int id) const {
         if(photo) return id==Menu?photoLayout().menu:RECT{};
         if(note) return id==Menu?RECT{width-u(42),u(5),width-u(10),u(37)}:RECT{};
-        int x=width-u(id==Views?78:44);
+        int x=width-u(id==GoHome?112:id==Views?78:44);
         return {x,u(11),x+u(32),u(43)};
     }
     int hit(POINT p) const {
@@ -1120,7 +1164,8 @@ struct Panel {
     }
     int control(POINT p) const {
         if(owner) return -1;
-        for(int id:{Views,Menu}) {
+        for(int id:{GoHome,Views,Menu}) {
+            if(id==GoHome && !away()) continue;
             RECT r=action(id); if(PtInRect(&r,p)) return id;
         }
         if(detailed()) for(int key:{ByName,ByDate,BySize}) {
@@ -1188,7 +1233,7 @@ struct Panel {
         put(L"GridIcon",std::to_wstring(gridSize));put(L"ListIcon",std::to_wstring(listSize));
         put(L"Sort",std::to_wstring(sortKey));put(L"SortDown",std::to_wstring(sortDown));
         put(L"ListSizes",std::to_wstring(listSizes));put(L"GridSizes",std::to_wstring(gridSizes));
-        put(L"Path",path);
+        put(L"Path",path);put(L"Home",folder()?home:L"");
         // Clear these when a folder takes over the section of a removed note.
         auto noteValue=[&](const wchar_t* key,const wstring& value) {
             WritePrivateProfileStringW(section.c_str(),key,note?value.c_str():nullptr,board->ini.c_str());
@@ -1222,6 +1267,12 @@ struct Panel {
         if(folder() && path.empty() && section!=L"Panel") return;
         if(folder() && path.empty()) path=known(FOLDERID_Desktop);
         if(folder() && path.empty()) path=known(FOLDERID_Profile);
+        if(folder()) {
+            // Earlier versions did not store this folder.
+            wchar_t saved[32768]{};
+            if(!board->ini.empty()) GetPrivateProfileStringW(section.c_str(),L"Home",L"",saved,32768,board->ini.c_str());
+            home=*saved?saved:path;
+        }
         compact=get(L"List",0)!=0;
         // Earlier versions had one switch for position and size.
         locks=get(L"Locks",get(L"Pinned",0)?LockPlace:0)&(LockPlace|LockEdit);
@@ -1472,13 +1523,14 @@ struct Panel {
         }
         // The buttons of Liquid Glass share a raised capsule.
         if(theme==LiquidGlass)
-            surface.liquid(dc,{width-u(80),u(9),width-u(10),u(45)},u(18),RGB(255,255,255),0.16,0.8,true);
+            surface.liquid(dc,{width-u(away()?114:80),u(9),width-u(10),u(45)},u(18),RGB(255,255,255),0.16,0.8,true);
         divider(dc,u(15),u(53));
         divider(dc,u(15),bottom()+u(3));
-        for(int id:{Views,Menu}) {
+        for(int id:{GoHome,Views,Menu}) {
+            if(id==GoHome && !away()) continue;
             RECT r=action(id);
             if(id==button) tile(dc,r,false);
-            const wchar_t* glyph=id==Views?(compact?L"\xE80A":L"\xEA37"):L"\xE712";
+            const wchar_t* glyph=id==GoHome?L"\xE80F":id==Views?(compact?L"\xE80A":L"\xEA37"):L"\xE712";
             label(dc,symbol,glyph,r,c.dim,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
         label(dc,bold,heading(),titleBox(),c.text);
@@ -1512,7 +1564,7 @@ struct Panel {
             int size=u(iconSize());
             int x=compact?r.left+u(!owner?32:opensLeft?24:12):(r.left+r.right-size)/2;
             int y=r.top+u(10);
-            icons.draw(dc,x,y,size,path,f);
+            icons.draw(dc,surface,x,y,size,path,f);
             if(!owner && (chosen || i==hover)) paintTick(dc,i,chosen);
             if(compact) {
                 label(dc,normal,name,{x+size+u(10),r.top,r.right-u(owner && f.dir && !opensLeft?26:8)-shown.date-shown.size,r.bottom},c.text);
@@ -1689,7 +1741,7 @@ struct Panel {
                 if(FAILED(items->GetItemAt(i,&item))) continue;
                 PWSTR str=nullptr;
                 if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&str))) {
-                    if(!add) navigate(str);
+                    if(!add) {home=str;navigate(str);}
                     else if(!board->create(str,false,h)) failed=true;
                     CoTaskMemFree(str);
                 }
@@ -1866,6 +1918,10 @@ struct Panel {
             applySurface();
             paintAgain();save();return;
         }
+        if(command==GoHome) {
+            if(away()) {navigate(home);save();}
+            return;
+        }
         if(command==ShowSizes) {
             setSizes(compact,!showsSizes());
             reveal();return;
@@ -1999,6 +2055,7 @@ struct Panel {
         } else {
         if(count()) add(SelectAll,Text::SelectAll,L"Ctrl+A");
         add(Explorer,Text::Explore,L"Ctrl+E");
+        if(away()) add(GoHome,Text::GoHome,L"Alt+Home");
         add(Up,Text::ParentFolder,L"Alt+↑");add(Refresh,Text::Refresh,L"F5");sep();
         add(Grid,Text::IconGrid,L"",!compact);add(List,Text::CompactList,L"",compact);
         HMENU orders=CreatePopupMenu();
@@ -2314,6 +2371,7 @@ struct Panel {
         }
         case WM_SYSKEYDOWN:
             if(wp==VK_UP){execute(Up);return 0;}
+            if(wp==VK_HOME){execute(GoHome);return 0;}
             if(wp==VK_LEFT){execute(Back);return 0;}break;
         case WM_KEYDOWN: {
             if(GetKeyState(VK_CONTROL)&0x8000) {
@@ -2405,6 +2463,7 @@ bool Board::create(const wstring& folder,bool restore,HWND source,Kind kind) {
     p.listSizes=listSizes;p.gridSizes=gridSizes;
     p.section=sectionName(widgets.size());
     p.path=folder;
+    if(kind==Kind::Folder) p.home=folder;
     p.note=kind==Kind::Note;
     p.photo=p.fitPhoto=kind==Kind::Photo;
     if(p.note) p.theme=Classic;

@@ -737,6 +737,41 @@ int wmain(int argc,wchar_t** argv) {
             write(L"Klasör 1\\z.bin",90000,2);
             list.execute(Refresh);assert(sized(90000,10000));
             assert(list.model.files[0].name==L"Klasör 1");
+            // The home button appears only away from the widget's own folder.
+            const auto homeAt=[&] {RECT r=list.action(GoHome);return POINT{(r.left+r.right)/2,(r.top+r.bottom)/2};};
+            assert(list.home==place && !list.away() && list.control(homeAt())!=GoHome);
+            const LONG wide=list.titleBox().right;
+            list.execute(Open,sub2,true);assert(waitFor(list,2) && list.away() && list.titleBox().right<wide);
+            list.execute(Open,deep,true);assert(waitFor(list,0) && list.control(homeAt())==GoHome);
+            render(list,L"bin\\home.bmp");
+            // The folder survives a restart, also inside a subfolder.
+            list.home.clear();list.load();assert(list.home==place && list.path==deep && list.away());
+            SendMessageW(list.h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(homeAt().x,homeAt().y));
+            assert(waitFor(list,6) && list.path==place && !list.away());
+            list.execute(Back);assert(waitFor(list,0) && list.path==deep);
+            SendMessageW(list.h,WM_SYSKEYDOWN,VK_HOME,0);assert(waitFor(list,6) && list.path==place);
+            assert(WritePrivateProfileStringW(list.section.c_str(),L"Home",nullptr,board.ini.c_str()));
+            list.home.clear();list.load();assert(list.home==place);
+            {
+                // A half-transparent black dot on glass only darkens what is behind it.
+                ThemeSurface glass;
+                glass.apply(list.h,Mica,60,true,palettes[Mica]);
+                BITMAPINFO info{};
+                auto& b=info.bmiHeader;
+                b.biSize=sizeof b;b.biWidth=40;b.biHeight=-40;b.biPlanes=1;b.biBitCount=32;
+                void* bits=nullptr;
+                HDC dc=CreateCompatibleDC(nullptr);
+                HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+                auto old=SelectObject(dc,bitmap);
+                auto pixels=static_cast<DWORD*>(bits);
+                glass.background(pixels,40,40,96);
+                const DWORD before=pixels[20*40+20]>>24;
+                assert(glass.image(dc,20,20,1,{0x40000000}) && glass.image(dc,22,20,1,{0xff102030}));
+                glass.composite(pixels,true);
+                const DWORD soft=pixels[20*40+20]>>24;
+                assert(before<150 && soft>before && soft<before+64 && pixels[20*40+22]==0xff102030);
+                SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+            }
             // Each view has its own switch.
             assert(list.showsSizes() && list.columns().size);
             list.execute(ShowSizes);assert(!list.showsSizes() && !list.columns().size && list.control({list.width-list.u(40),list.u(68)})!=ColumnMenu+BySize);
@@ -757,7 +792,7 @@ int wmain(int argc,wchar_t** argv) {
             board.remove(&list);board.retired.clear();
             for(auto name:{L"a2.txt",L"a10.jpg",L"b.txt",L"c.jpg"}) assert(DeleteFileW(join(place,name).c_str()));
             for(const auto& d:{sub1,sub2,place}) assert(RemoveDirectoryW(d.c_str()));
-            puts("PASS: date and size columns, sorting, live sizes, saved order, folder sizes");
+            puts("PASS: date and size columns, sorting, live sizes, saved order, folder sizes, home folder");
         }
         {
             const auto from=join(folder,L"Kaynak ğ"),to=join(folder,L"Hedef"),inside=join(to,L"Alt");

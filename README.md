@@ -35,6 +35,7 @@ While it runs, WinFolderView hides the regular desktop icons. They come back whe
 ### Folders
 
 - **Live contents.** Browse and open files without leaving the desktop. Rest the pointer on a subfolder to look inside it.
+- **Easy to get back.** After opening subfolders in a widget, the home button returns to the folder you added.
 - **Two views.** An icon grid, or a list with dates and sizes. Icons range from 16 to 96 px.
 - **Folder sizes.** Calculated in the background, and shown or hidden separately for each view.
 - **Sorting.** By name, date, size or type, remembered for each widget.
@@ -74,6 +75,7 @@ Arabic, Bengali, Chinese (Simplified), Dutch, English, French, German, Hindi, In
 | `F2` | Change the title or caption |
 | `Backspace` | Go back |
 | `Alt+↑` | Go to the parent folder |
+| `Alt+Home` | Return to the widget's own folder |
 | `F5` | Refresh, and calculate folder sizes again |
 | `Ctrl+A` | Select all items |
 | `Ctrl+C` | Copy the paths of the selected items |
@@ -83,7 +85,7 @@ Arabic, Bengali, Chinese (Simplified), Dutch, English, French, German, Hindi, In
 | `Ctrl+Shift+L` | Lock or unlock all widgets |
 | `Shift` while dropping a widget | Place it without aligning it |
 | `Ctrl+,` | Settings |
-| `Alt+F4` | Close all widgets |
+| `Alt+F4` | Exit the app |
 
 ## Good to know
 
