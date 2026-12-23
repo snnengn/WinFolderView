@@ -12,10 +12,12 @@ call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
 :compile
 if not exist bin mkdir bin
-cl /nologo /W4 /O2 /MT /EHsc /utf-8 /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /permissive- /Fo:bin\ /Fe:bin\WinFolderView.exe main.cpp user32.lib gdi32.lib shell32.lib shlwapi.lib comctl32.lib ole32.lib uuid.lib dwmapi.lib /link /MANIFEST:EMBED /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+rc /nologo /fo bin\app.res app.rc
+if errorlevel 1 exit /b 1
+cl /nologo /W4 /O2 /MT /EHsc /utf-8 /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /permissive- /Fo:bin\ /Fe:bin\WinFolderView.exe main.cpp bin\app.res user32.lib gdi32.lib shell32.lib shlwapi.lib comctl32.lib ole32.lib uuid.lib dwmapi.lib /link /MANIFEST:EMBED /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
 if errorlevel 1 exit /b 1
 if /i not "%~1"=="test" exit /b 0
-cl /nologo /W4 /O2 /MT /EHsc /utf-8 /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /permissive- /Fo:bin\ /Fe:bin\test.exe test.cpp user32.lib gdi32.lib shell32.lib shlwapi.lib comctl32.lib ole32.lib uuid.lib dwmapi.lib /link /MANIFEST:EMBED /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+cl /nologo /W4 /O2 /MT /EHsc /utf-8 /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /permissive- /Fo:bin\ /Fe:bin\test.exe test.cpp bin\app.res user32.lib gdi32.lib shell32.lib shlwapi.lib comctl32.lib ole32.lib uuid.lib dwmapi.lib /link /MANIFEST:EMBED /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
 if errorlevel 1 exit /b 1
 bin\test.exe "%CD%\bin\Deneme-%RANDOM%"
 exit /b %errorlevel%

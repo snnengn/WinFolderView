@@ -35,6 +35,25 @@ void render(Panel& p,const wchar_t *file) {
     }
     SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
 }
+void savePicture(HWND window,const wchar_t* file) {
+    RECT r{};
+    GetWindowRect(window,&r);
+    const int w=r.right-r.left,ht=r.bottom-r.top;
+    BITMAPINFO info{};
+    auto& b=info.bmiHeader;
+    b.biSize=sizeof b;b.biWidth=w;b.biHeight=-ht;b.biPlanes=1;b.biBitCount=32;
+    void* data=nullptr;
+    HDC dc=CreateCompatibleDC(nullptr);
+    HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
+    auto old=SelectObject(dc,bitmap);
+    SendMessageW(window,WM_PRINT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT|PRF_CHILDREN|PRF_ERASEBKGND|PRF_NONCLIENT);
+    GdiFlush();
+    FILE* out=nullptr;_wfopen_s(&out,file,L"wb");assert(out);
+    BITMAPFILEHEADER header{};header.bfType=0x4D42;
+    header.bfOffBits=sizeof header+sizeof b;header.bfSize=header.bfOffBits+4*w*ht;
+    fwrite(&header,sizeof header,1,out);fwrite(&b,sizeof b,1,out);fwrite(data,4,size_t(w)*ht,out);fclose(out);
+    SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+}
 int wmain(int argc,wchar_t** argv) {
     setvbuf(stdout,nullptr,_IONBF,0); // keep messages when an assertion stops the program
     if(argc!=2) {puts("Usage: test.exe <new test directory>"); return 1;}
@@ -46,6 +65,14 @@ int wmain(int argc,wchar_t** argv) {
     auto instance=GetModuleHandleW(nullptr);
     WNDCLASSW wc{};wc.lpfnWndProc=Panel::proc;wc.hInstance=instance;wc.lpszClassName=ClassName;
     assert(RegisterClassW(&wc));
+    for(int size:{16,32,48,256}) {
+        HICON icon=appIcon(size);
+        ICONINFO parts{};
+        BITMAP image{};
+        assert(icon && GetIconInfo(icon,&parts) && GetObjectW(parts.hbmColor,sizeof image,&image) && image.bmWidth==size);
+        DeleteObject(parts.hbmColor);DeleteObject(parts.hbmMask);DestroyIcon(icon);
+    }
+    puts("PASS: app icon");
     {
         SnapAxis beside{708,1108,true,true,324,12};
         beside.align(20,700,16,false);
@@ -332,19 +359,21 @@ int wmain(int argc,wchar_t** argv) {
                     printf("TOO WIDE: %ls, text %d: %d > %d\n",languages[i].code,int(text),size,limit);
                     fits=false;
                 };
-                for(Text text:{Text::StartupOption,Text::IconsOption,Text::HoverOption,Text::SnapOption})
+                for(Text text:{Text::StartupOption,Text::IconsOption,Text::HoverOption,Text::SnapOption,Text::ListSizeOption,Text::GridSizeOption})
                     check(window.normal,text,window.u(368));
                 check(window.normal,Text::Description,window.u(392));
                 check(window.normal,Text::OpenSettingsFolder,window.u(224));
                 check(window.normal,Text::Close,window.u(88));
                 for(Text text:{Text::StatusDesktop,Text::StatusTop,Text::StatusWindow}) check(left.miniSize,text,left.u(79));
                 for(Text text:{Text::RetryHint,Text::EmptyHint}) check(left.normal,text,left.u(MinWidth));
+                // The sorted column also holds an arrow.
+                for(Text text:{Text::SortDate,Text::SortSize}) check(left.miniSize,text,left.u(66-15));
                 render(left,nullptr);
             }
             ReleaseDC(nullptr,dc);
             assert(fits);
             board.setLanguage(L"");
-            puts("PASS: 11 languages, switching, persistence, text widths");
+            puts("PASS: 21 languages, switching, persistence, text widths");
             assert(!left.freeMove());
             toggle(SettingsWindow::SnapBox);
             toggle(SettingsWindow::HoverBox);
@@ -356,6 +385,19 @@ int wmain(int argc,wchar_t** argv) {
             window.refresh();
             toggle(SettingsWindow::SnapBox);toggle(SettingsWindow::HoverBox);toggle(SettingsWindow::IconsBox);
             assert(board.snapping && board.hoverLists && board.hideIcons);
+            // The size boxes set every widget, and follow changes made in a menu.
+            auto on=[&](int id) {return IsDlgButtonChecked(window.h,id)==BST_CHECKED;};
+            assert(on(SettingsWindow::ListSizeBox) && !on(SettingsWindow::GridSizeBox));
+            toggle(SettingsWindow::GridSizeBox);toggle(SettingsWindow::ListSizeBox);
+            assert(left.gridSizes && !left.listSizes && board.gridSizes && !board.listSizes);
+            assert(on(SettingsWindow::GridSizeBox) && GetPrivateProfileIntW(L"Panel",L"GridSizes",0,board.ini.c_str())==1);
+            board.gridSizes=false;board.listSizes=true;board.loadGeneral();
+            assert(board.gridSizes && !board.listSizes);
+            left.execute(ShowSizes);window.refresh();
+            assert(!left.gridSizes && !on(SettingsWindow::GridSizeBox));
+            toggle(SettingsWindow::GridSizeBox);toggle(SettingsWindow::GridSizeBox);toggle(SettingsWindow::ListSizeBox);
+            assert(!left.gridSizes && left.listSizes);
+            savePicture(window.h,L"bin\\settings.bmp");
             toggle(IDCANCEL);
             assert(!window.h);
             left.execute(Settings);
@@ -609,6 +651,115 @@ int wmain(int argc,wchar_t** argv) {
             puts("PASS: photos: camera rotation, shape, caption, tilt, persistence, removal");
         }
         {
+            // Dates and sizes in the list, and every order.
+            const auto place=join(folder,L"Sıra"),sub1=join(place,L"Klasör 1"),sub2=join(place,L"Klasör 2");
+            for(const auto& d:{place,sub1,sub2}) assert(CreateDirectoryW(d.c_str(),nullptr));
+            auto write=[&](const wchar_t* name,DWORD size,WORD day) {
+                HANDLE f=CreateFileW(join(place,name).c_str(),GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+                assert(f!=INVALID_HANDLE_VALUE);
+                SetFilePointer(f,LONG(size),nullptr,FILE_BEGIN);assert(SetEndOfFile(f));
+                SYSTEMTIME when{2025,3,0,day,12,30,0,0};
+                FILETIME time{};
+                assert(SystemTimeToFileTime(&when,&time) && SetFileTime(f,nullptr,nullptr,&time));
+                CloseHandle(f);
+            };
+            write(L"a2.txt",3000,5);write(L"a10.jpg",5000000,1);write(L"b.txt",3000,9);write(L"c.jpg",0,7);
+            assert(board.create(place,false,board.widgets.front()->h));
+            Panel& list=*board.widgets.back();
+            assert(waitFor(list,6));
+            auto order=[&] {
+                wstring result;
+                for(int i=2;i<list.count();++i) result+=list.model.files[i].name+L" ";
+                assert(list.model.files[0].dir && list.model.files[1].dir);
+                return result;
+            };
+            assert(shownName({L"Oyun.lnk"})==L"Oyun" && shownName({L"Site.v2.URL"})==L"Site.v2");
+            assert(shownName({L"a.lnk.txt"})==L"a.lnk.txt" && shownName({L".lnk"})==L".lnk" && shownName({L"k.lnk",true})==L"k.lnk");
+            assert(list.control({list.u(26),list.u(27)})==-1 && list.titleBox().left==list.u(16));
+            const int gridTop=list.top();
+            assert(list.control({list.u(60),list.u(68)})==-1);
+            list.execute(List);
+            SetWindowPos(list.h,nullptr,0,0,list.u(464),list.u(373),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            assert(list.top()>gridTop && list.columns().time && list.columns().size);
+            assert(order()==L"a2.txt a10.jpg b.txt c.jpg ");
+            auto press=[&](int key,UINT message=WM_LBUTTONDOWN) {
+                RECT r=list.column(key);
+                POINT at{(r.left+r.right)/2,(r.top+r.bottom)/2},screen=at;
+                ClientToScreen(list.h,&screen);
+                assert(SendMessageW(list.h,WM_NCHITTEST,0,MAKELPARAM(screen.x,screen.y))==HTCLIENT);
+                SendMessageW(list.h,message,MK_LBUTTON,MAKELPARAM(at.x,at.y));
+                SendMessageW(list.h,WM_LBUTTONUP,0,MAKELPARAM(at.x,at.y));
+            };
+            list.pickOnly(2);
+            press(ByName);assert(order()==L"c.jpg b.txt a10.jpg a2.txt " && list.model.files[0].name==L"Klasör 2");
+            // The selection follows the file.
+            assert(list.picked==std::set<int>{5} && list.sel==5);
+            press(BySize);assert(order()==L"a10.jpg a2.txt b.txt c.jpg " && list.model.files[0].name==L"Klasör 1");
+            press(BySize,WM_LBUTTONDBLCLK);assert(order()==L"c.jpg a2.txt b.txt a10.jpg ");
+            press(ByDate);assert(order()==L"b.txt c.jpg a2.txt a10.jpg " && list.sortDown);
+            render(list,L"bin\\details.bmp");
+            assert(GetPrivateProfileIntW(list.section.c_str(),L"Sort",0,board.ini.c_str())==ByDate);
+            assert(GetPrivateProfileIntW(list.section.c_str(),L"SortDown",0,board.ini.c_str())==1);
+            list.sortKey=ByName;list.sortDown=false;list.load();assert(list.sortKey==ByDate && list.sortDown);
+            // A written file updates its size and its place.
+            write(L"a10.jpg",7000,20);
+            for(int i=0;i<150 && list.model.files[2].name!=L"a10.jpg";++i) waitFor(list,-1,20);
+            assert(order()==L"a10.jpg b.txt c.jpg a2.txt " && list.model.files[2].size==7000);
+            list.execute(SortUp);assert(order()==L"a2.txt c.jpg b.txt a10.jpg ");
+            list.execute(SortMenu+ByType);assert(order()==L"a10.jpg c.jpg a2.txt b.txt ");
+            list.execute(Grid);assert(order()==L"a10.jpg c.jpg a2.txt b.txt " && list.top()==gridTop);
+            list.execute(List);
+            SetWindowPos(list.h,nullptr,0,0,list.u(MinWidth),list.u(300),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            assert(!list.columns().time);
+            render(list,L"bin\\details-narrow.bmp");
+            assert(dateText(0,true).empty() && !dateText(list.model.files[2].time,true).empty());
+            // Folder sizes include hidden files and subfolders, but no linked folders.
+            const auto deep=join(sub2,L"İç"),link=join(sub1,L"Bağlantı");
+            assert(CreateDirectoryW(deep.c_str(),nullptr));
+            write(L"Klasör 2\\x.bin",4000,2);write(L"Klasör 2\\İç\\y.bin",6000,2);write(L"Klasör 1\\z.bin",500,2);
+            assert(SetFileAttributesW(join(deep,L"y.bin").c_str(),FILE_ATTRIBUTE_HIDDEN));
+            assert(!_wsystem((L"mklink /J \""+link+L"\" \""+sub2+L"\" >nul").c_str()));
+            auto sized=[&](ULONGLONG one,ULONGLONG two) {
+                auto matches=[&] {
+                    int good=0;
+                    for(const auto& f:list.model.files)
+                        good+=f.sized && ((f.name==L"Klasör 1" && f.size==one) || (f.name==L"Klasör 2" && f.size==two));
+                    return good==2;
+                };
+                for(int i=0;i<250 && !(matches() && list.sizer.idle());++i) waitFor(list,-1,20);
+                return matches();
+            };
+            list.execute(Refresh);assert(sized(500,10000));
+            assert(list.sizeLabel(list.model.files[0])==sizeText(500));
+            list.execute(SortMenu+BySize);
+            assert(list.sortDown && list.model.files[0].name==L"Klasör 2" && list.model.files[1].dir);
+            // A new measurement also corrects the order.
+            write(L"Klasör 1\\z.bin",90000,2);
+            list.execute(Refresh);assert(sized(90000,10000));
+            assert(list.model.files[0].name==L"Klasör 1");
+            // Each view has its own switch.
+            assert(list.showsSizes() && list.columns().size);
+            list.execute(ShowSizes);assert(!list.showsSizes() && !list.columns().size && list.control({list.width-list.u(40),list.u(68)})!=ColumnMenu+BySize);
+            list.execute(Grid);assert(!list.showsSizes());
+            const int plain=list.row();
+            list.execute(ShowSizes);assert(list.showsSizes() && list.row()>plain);
+            SetWindowPos(list.h,nullptr,0,0,list.u(464),list.u(373),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+            waitFor(list,-1,300);
+            render(list,L"bin\\grid-sizes.bmp");
+            {const auto look=list.theme;list.execute(ThemeMenu+LiquidGlass);render(list,L"bin\\grid-sizes-light.bmp");list.execute(ThemeMenu+look);}
+            list.listSizes=true;list.gridSizes=false;list.load();assert(!list.listSizes && list.gridSizes);
+            list.execute(List);list.execute(ShowSizes);
+            waitFor(list,-1,100);
+            render(list,L"bin\\details-sizes.bmp");
+            assert(RemoveDirectoryW(link.c_str()));
+            for(const auto& f:{join(sub2,L"x.bin"),join(deep,L"y.bin"),join(sub1,L"z.bin")}) assert(DeleteFileW(f.c_str()));
+            assert(RemoveDirectoryW(deep.c_str()));
+            board.remove(&list);board.retired.clear();
+            for(auto name:{L"a2.txt",L"a10.jpg",L"b.txt",L"c.jpg"}) assert(DeleteFileW(join(place,name).c_str()));
+            for(const auto& d:{sub1,sub2,place}) assert(RemoveDirectoryW(d.c_str()));
+            puts("PASS: date and size columns, sorting, live sizes, saved order, folder sizes");
+        }
+        {
             const auto from=join(folder,L"Kaynak ğ"),to=join(folder,L"Hedef"),inside=join(to,L"Alt");
             for(const auto& d:{from,to,inside}) assert(CreateDirectoryW(d.c_str(),nullptr));
             auto make=[](const wstring& name) {
@@ -700,6 +851,25 @@ int wmain(int argc,wchar_t** argv) {
                 target.execute(SelectAll);assert(target.picked.size()==4);
                 render(target,nullptr);
                 SendMessageW(target.h,WM_KEYDOWN,VK_ESCAPE,0);assert(target.picked.empty());
+                // Check boxes select one by one without a key, in both views.
+                for(int view:{int(Grid),int(List)}) {
+                    target.execute(view);
+                    auto at=[&](int i) {RECT r=target.tick(i);return MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);};
+                    auto check=[&](int i,UINT message=WM_LBUTTONDOWN,WPARAM keys=0) {
+                        SendMessageW(target.h,message,MK_LBUTTON|keys,at(i));SendMessageW(target.h,WM_LBUTTONUP,0,at(i));
+                    };
+                    target.pickOnly(-1);
+                    check(0);check(2);assert((target.picked==Set{0,2}));
+                    check(3,WM_LBUTTONDBLCLK);assert((target.picked==Set{0,2,3}));
+                    SendMessageW(target.h,WM_MOUSEMOVE,0,at(1));
+                    assert(target.hover==1 && target.tickHover);
+                    render(target,view==Grid?L"bin\\ticks-grid.bmp":L"bin\\ticks-list.bmp");
+                    check(2);assert((target.picked==Set{0,3}));
+                    check(1,WM_LBUTTONDOWN,MK_SHIFT);assert((target.picked==Set{0,1,2,3}));
+                    SendMessageW(target.h,WM_MOUSEMOVE,0,point(1));assert(!target.tickHover);
+                    click(1);assert(target.picked==Set{1});
+                }
+                target.execute(Grid);
                 // The selection follows the files when the folder changes.
                 click(1);click(3,MK_CONTROL);
                 make(join(to,L"aa.txt"));assert(waitFor(target,5));
@@ -735,7 +905,7 @@ int wmain(int argc,wchar_t** argv) {
                 for(const auto& f:{L"a.txt",L"b.txt"}) assert(DeleteFileW(join(inside,f).c_str()));
                 SendMessageW(target.h,WM_LBUTTONDOWN,MK_LBUTTON,below);
                 SendMessageW(target.h,WM_LBUTTONUP,0,below);
-                puts("PASS: multiple selection: Ctrl, Shift, rectangle, select all, live changes, group move");
+                puts("PASS: multiple selection: check boxes, Ctrl, Shift, rectangle, select all, live changes, group move");
             }
             assert(board.create(L"",false,source,Kind::Photo) && board.createNote(source));
             Panel& card=*board.widgets[board.widgets.size()-2];
@@ -748,6 +918,11 @@ int wmain(int argc,wchar_t** argv) {
             assert(drop(card,join(from,L"üç.png"),0,middle)==DROPEFFECT_COPY);
             // Windows may return the drive letter in the other case.
             assert(!_wcsicmp(card.path.c_str(),join(from,L"üç.png").c_str()) && exists(card.path));
+            // A folder added from a note has nothing to inherit but the settings.
+            board.gridSizes=true;
+            assert(board.create(to,false,paper.h) && board.widgets.back()->gridSizes);
+            board.gridSizes=false;
+            board.remove(board.widgets.back().get());
             paper.finishNote();
             paper.acceptDrop({},L"ilk\nsatır");paper.acceptDrop({},L"son");
             assert(paper.noteText==L"ilk\r\nsatır\r\nson");

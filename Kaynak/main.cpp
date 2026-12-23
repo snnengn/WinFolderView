@@ -14,6 +14,9 @@
 #include <thread>
 #include <mutex>
 #include <set>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -31,9 +34,10 @@ using std::wstring;
 using std::vector;
 constexpr UINT Updated=WM_APP+1, Tray=WM_APP+2, Icons=WM_APP+3;
 constexpr UINT AddRequest=WM_APP+4, DesktopOrderChanged=WM_APP+5;
-constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4, BandTimer=5;
+constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4, BandTimer=5, SizeTimer=6;
+constexpr DWORD SizeRetry=10000, SizeAge=120000; // milliseconds
 constexpr UINT OpenFlyoutItem=WM_APP+6, ShowShellMenu=WM_APP+7;
-constexpr UINT TitleEdited=WM_APP+8, PhotoReady=WM_APP+9;
+constexpr UINT TitleEdited=WM_APP+8, PhotoReady=WM_APP+9, FolderSized=WM_APP+10;
 constexpr size_t OpenWithoutAsking=15; // the same limit as File Explorer
 constexpr int IconSizes[]={16,24,32,48,64,96};
 constexpr int LastSize=int(std::size(IconSizes))-1;
@@ -44,12 +48,24 @@ constexpr int PhotoMinSize=140, PhotoSize=300;
 constexpr wchar_t PhotoTypes[]=L"*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.ico";
 constexpr wchar_t ClassName[]=L"WinFolderView.Main.1";
 constexpr wchar_t AppName[]=L"WinFolderView";
+constexpr int AppIcon=1; // in app.rc
+HICON appIcon(int size) {
+    return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(AppIcon),IMAGE_ICON,size,size,0));
+}
 enum Command { Choose=101, Explorer, Refresh, Grid, List, Desktop, Floating, Top, Quit, 
                Open, Reveal, Copy, Up, Menu, Views, Back, AddWidget, RemoveWidget,
                Pin, Rename, Settings, AddNote, AddPhoto, Tilted,
                PinPosition, PinSize, LockEditing, PinAll, SelectAll, SizeMenu=200, ThemeMenu=300,
-               ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn, NoteColorMenu=600 };
-struct Entry { wstring name; bool dir; };
+               ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn, NoteColorMenu=600,
+               SortMenu=700, SortUp=710, SortDown, ColumnMenu=720, ShowSizes=730 };
+enum SortKey { ByName, ByDate, BySize, ByType, SortKeyCount };
+struct Entry {
+    wstring name;
+    bool dir=false;
+    ULONGLONG size=0,time=0; // the time is a FILETIME in UTC
+    int rank=0;              // place in the order by name
+    bool sized=false;        // a folder's size is found later
+};
 struct Result {
     vector<Entry> files;
     DWORD error=0;
@@ -69,6 +85,41 @@ wstring title(const wstring& path) {
     auto p=path.find_last_of(L'\\');
     return p==wstring::npos || p+1==path.size()?path:path.substr(p+1);
 }
+// Folders stay first in every order, and equal items follow their names.
+void sortEntries(vector<Entry>& files,int key,bool down) {
+    std::sort(files.begin(),files.end(),[=](const Entry& a,const Entry& b) {
+        if(a.dir!=b.dir) return a.dir;
+        int order=0;
+        if(key==ByName) order=a.rank<b.rank?-1:a.rank>b.rank;
+        else if(key==ByDate) order=a.time<b.time?-1:a.time>b.time;
+        else if(key==BySize) order=a.size<b.size?-1:a.size>b.size;
+        else if(!a.dir) order=StrCmpIW(PathFindExtensionW(a.name.c_str()),PathFindExtensionW(b.name.c_str()));
+        if(order) return down?order>0:order<0;
+        return a.rank<b.rank;
+    });
+}
+// The date and time in the user's Windows format.
+wstring dateText(ULONGLONG time,bool withTime) {
+    const FILETIME file{DWORD(time),DWORD(time>>32)};
+    SYSTEMTIME utc{},local{};
+    if(!time || !FileTimeToSystemTime(&file,&utc) || !SystemTimeToTzSpecificLocalTime(nullptr,&utc,&local)) return L"";
+    wchar_t text[96]{};
+    if(!GetDateFormatEx(LOCALE_NAME_USER_DEFAULT,DATE_SHORTDATE,&local,nullptr,text,96,nullptr)) return L"";
+    wstring result=text;
+    if(withTime && GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT,TIME_NOSECONDS,&local,nullptr,text,96)) result+=wstring(L" ")+text;
+    return result;
+}
+// Like File Explorer, leave out the extension of shortcuts.
+wstring shownName(const Entry& f) {
+    const wchar_t* ext=PathFindExtensionW(f.name.c_str());
+    if(f.dir || ext==f.name.c_str() || (_wcsicmp(ext,L".lnk") && _wcsicmp(ext,L".url"))) return f.name;
+    return f.name.substr(0,ext-f.name.c_str());
+}
+wstring sizeText(ULONGLONG size) {
+    wchar_t text[48]{};
+    return StrFormatByteSizeW(LONGLONG(size),text,48)?text:L"";
+}
+#include "foldersize.h"
 // Settings files hold one line per value.
 wstring escapeLines(const wstring& value) {
     wstring result;
@@ -195,7 +246,8 @@ class Directory {
                 }
                 if(watch!=INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch);
                 watch=FindFirstChangeNotificationW(path.c_str(),FALSE,
-                    FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES);
+                    FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES|
+                    FILE_NOTIFY_CHANGE_SIZE|FILE_NOTIFY_CHANGE_LAST_WRITE);
             } else if(ev==WAIT_OBJECT_0+2) {
                 if(!FindNextChangeNotification(watch)) {
                     FindCloseChangeNotification(watch); watch=INVALID_HANDLE_VALUE;
@@ -228,7 +280,9 @@ class Directory {
                     if(data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM)) continue;
                     if(!wcscmp(data.cFileName,L".")||!wcscmp(data.cFileName,L"..")) continue;
                     bool dir=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
-                    out->files.push_back({data.cFileName,dir});
+                    out->files.push_back({data.cFileName,dir,
+                        ULONGLONG(data.nFileSizeHigh)<<32|data.nFileSizeLow,
+                        ULONGLONG(data.ftLastWriteTime.dwHighDateTime)<<32|data.ftLastWriteTime.dwLowDateTime});
                 } while(FindNextFileW(find,&data));
                 DWORD err=GetLastError();
                 FindClose(find);
@@ -239,6 +293,7 @@ class Directory {
                 if(a.dir!=b.dir) return a.dir;
                 return StrCmpLogicalW(a.name.c_str(),b.name.c_str())<0;
             });
+            for(size_t i=0;i<out->files.size();++i) out->files[i].rank=int(i);
             {
                 std::lock_guard<std::mutex> guard(lock);
                 if(seq!=serial) continue;
@@ -539,6 +594,9 @@ struct Board {
     // General settings, shared by every widget.
     wstring language;
     bool hideIcons=true,hoverLists=true,snapping=true;
+    bool listSizes=true,gridSizes=false; // for new widgets
+    bool allShowSizes(bool list) const;
+    void showSizes(bool list,bool on);
     std::unique_ptr<SettingsWindow> settings;
     HANDLE guardStop=nullptr;
     HWINEVENTHOOK orderHook=nullptr;
@@ -596,7 +654,7 @@ struct Panel {
     wstring heading() const {return customTitle.empty() && !photo?note?wstring(tr(Text::Note)):title(path):customTitle;}
     RECT titleBox() const {
         if(photo) return photoLayout().caption;
-        return {u(note?16:48),u(note?5:11),action(note?Menu:Views).left-u(6),u(note?37:43)};
+        return {u(16),u(note?5:11),action(note?Menu:Views).left-u(6),u(note?37:43)};
     }
     // Only the words are clickable. The rest of the header moves the widget.
     bool onTitle(POINT p) const {
@@ -625,6 +683,125 @@ struct Panel {
         if(note!=other.note || photo!=other.photo) return;
         noteColor=other.noteColor;
         theme=other.theme;transparency=other.transparency;blur=other.blur;
+        sortKey=other.sortKey;sortDown=other.sortDown;
+        listSizes=other.listSizes;gridSizes=other.gridSizes;
+    }
+    int sortKey=ByName;
+    bool sortDown=false;
+    void sortBy(int key,bool down) {
+        sortKey=key;sortDown=down;
+        auto next=model;
+        sortEntries(next.files,sortKey,sortDown);
+        show(std::move(next));
+        setScroll(0);
+    }
+    bool listSizes=true,gridSizes=false;
+    bool showsSizes() const {return folder() && !owner && (compact?listSizes:gridSizes);}
+    void setSizes(bool list,bool on) {
+        (list?listSizes:gridSizes)=on;
+        requestSizes();
+        setScroll(scroll);
+        save();
+    }
+    // Changes deep inside a folder are not reported, so sizes also get old.
+    struct Measured {ULONGLONG size=0,time=0,when=0;bool stale=false;};
+    std::unordered_map<wstring,Measured> measured;
+    FolderSizes sizer;
+    void fillSizes(vector<Entry>& files) const {
+        for(auto& f:files) if(f.dir) {
+            const auto found=measured.find(join(path,f.name));
+            f.sized=found!=measured.end();
+            f.size=f.sized && found->second.size!=SizeUnavailable?found->second.size:0;
+        }
+    }
+    wstring sizeLabel(const Entry& f) const {
+        if(!f.dir) return sizeText(f.size);
+        const auto found=measured.find(join(path,f.name));
+        if(found==measured.end()) return L"…";
+        return found->second.size==SizeUnavailable?L"":sizeText(found->second.size);
+    }
+    void requestSizes(bool aged=false) {
+        KillTimer(h,SizeTimer);
+        vector<FolderSizes::Item> wanted;
+        if(showsSizes() || (folder() && !owner && sortKey==BySize)) {
+            const ULONGLONG now=GetTickCount64();
+            for(const auto& f:model.files) {
+                if(!f.dir) break; // folders come first
+                const wstring full=join(path,f.name);
+                const auto found=measured.find(full);
+                if(found!=measured.end()) {
+                    auto& known=found->second;
+                    const bool changed=known.time!=f.time;
+                    if((changed && now-known.when>=SizeRetry) || (aged && now-known.when>=SizeAge)) known.stale=true;
+                    // Do not keep measuring a folder that changes all the time.
+                    if(changed && !known.stale) SetTimer(h,SizeTimer,SizeRetry,nullptr);
+                    if(!known.stale) continue;
+                }
+                wanted.push_back({full,f.time,0});
+            }
+        }
+        sizer.request(std::move(wanted));
+    }
+    void takeSizes() {
+        if(measured.size()>10000) measured.clear();
+        for(auto& item:sizer.take()) measured[item.path]={item.size,item.time,GetTickCount64(),false};
+        fillSizes(model.files);
+        paintAgain();
+        if(!sizer.idle()) return;
+        requestSizes();
+        // Sort once at the end, so that items do not jump about meanwhile.
+        if(sortKey!=BySize) return;
+        auto next=model;
+        sortEntries(next.files,sortKey,sortDown);
+        if(std::equal(next.files.begin(),next.files.end(),model.files.begin(),
+            [](const Entry& a,const Entry& b) {return a.rank==b.rank;})) return;
+        show(std::move(next));
+        setScroll(scroll);
+    }
+    // The list view shows the date and size beside the names. A narrow widget
+    // leaves out the time first and then the date, to keep names readable.
+    struct Columns {int date=0,size=0;bool time=false;};
+    int dateWidth=0,shortDateWidth=0;
+    bool detailed() const {return compact && !owner && folder();}
+    Columns columns() const {
+        const int room=cell()-u(32+iconSize()+18+90),size=listSizes?u(66):0;
+        if(room>=dateWidth+size) return {dateWidth,size,true};
+        if(room>=shortDateWidth+size) return {shortDateWidth,size,false};
+        return {0,room>=size?size:0,false};
+    }
+    // Horizontal place of a column. Empty when it does not fit.
+    RECT column(int key) const {
+        const auto shown=columns();
+        const int right=u(10)+cell()-u(8),y=u(57),end=u(79);
+        if(key==BySize) return shown.size?RECT{right-shown.size,y,right,end}:RECT{};
+        if(key==ByDate) return shown.date?RECT{right-shown.size-shown.date,y,right-shown.size,end}:RECT{};
+        return {u(18),y,right-shown.size-shown.date,end};
+    }
+    int measure(HFONT font,const wstring& value) const {
+        HDC dc=GetDC(h);
+        auto old=SelectObject(dc,font);
+        SIZE size{};
+        GetTextExtentPoint32W(dc,value.c_str(),int(value.size()),&size);
+        SelectObject(dc,old);ReleaseDC(h,dc);
+        return size.cx;
+    }
+    void paintColumns(HDC dc) {
+        const auto& c=colors();
+        for(int key:{ByName,ByDate,BySize}) {
+            RECT r=column(key);
+            if(IsRectEmpty(&r)) continue;
+            if(button==ColumnMenu+key) tile(dc,r,false);
+            const wstring name=tr(key==ByName?Text::SortName:key==ByDate?Text::SortDate:Text::SortSize);
+            const bool active=key==sortKey;
+            const int arrow=active?u(14):0;
+            if(key==ByName) r.left=u(42);
+            else r.left=std::max(int(r.left),int(r.right)-measure(miniSize,name)-arrow-u(1));
+            r.right-=arrow;
+            label(dc,miniSize,name,r,active?c.accent:c.dim);
+            if(!active) continue;
+            const int x=std::min(int(r.right),int(r.left)+measure(miniSize,name)+u(2));
+            label(dc,tickFont,sortDown?L"\xE70D":L"\xE70E",{x,r.top,x+u(12),r.bottom},c.accent,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        }
     }
     const Palette& colors() const {return photo?photoPalette:note?notePalettes[noteColor]:palettes[theme];}
     Directory directory;
@@ -646,7 +823,7 @@ struct Panel {
     // Shift selection.
     std::set<int> picked,bandBase;
     int mark=-1;
-    bool pickOnRelease=false,toggleOnRelease=false;
+    bool pickOnRelease=false,toggleOnRelease=false,tickHover=false;
     bool banding=false;
     POINT bandStart{},bandEnd{}; // relative to the contents, not to the window
     POINT bandPointer{};
@@ -678,8 +855,44 @@ struct Panel {
         for(int i:picked) result.push_back(join(path,model.files[i].name));
         return result;
     }
+    // The check box of an item adds it to the selection without the Ctrl key.
+    RECT tick(int index) const {
+        const RECT r=box(index);
+        const int size=u(16),x=r.left+u(8),y=compact?(r.top+r.bottom-size)/2:r.top+u(7);
+        return {x,y,x+size,y+size};
+    }
+    bool onTick(POINT p) const {
+        const int index=owner || !folder()?-1:hit(p);
+        if(index<0) return false;
+        // The clickable area is larger than the box, and a full row high in lists.
+        const RECT r=tick(index);
+        return p.x<r.right+u(4) && (compact || p.y<r.bottom+u(4));
+    }
+    void paintTick(HDC dc,int index,bool chosen) {
+        const auto& c=colors();
+        RECT r=tick(index);
+        if(theme==LiquidGlass) {
+            // A round mark, as in Apple's lists.
+            const bool lit=chosen || (index==hover && tickHover);
+            surface.liquid(dc,r,u(8),lit?c.selection:c.text,chosen?1:0.85);
+            if(chosen) ::label(dc,tickFont,L"\xE73E",r,RGB(255,255,255),DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            else {
+                InflateRect(&r,-std::max(1,u(1)),-std::max(1,u(1)));
+                surface.liquid(dc,r,u(8),c.base,0.8);
+            }
+            return;
+        }
+        roundBox(dc,r,chosen || (index==hover && tickHover)?c.accent:c.dim,u(5));
+        if(chosen) {
+            ::label(dc,tickFont,L"\xE73E",r,c.base,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            return;
+        }
+        InflateRect(&r,-std::max(1,u(1)),-std::max(1,u(1)));
+        roundBox(dc,r,c.base,u(4));
+    }
     void pressItem(POINT p,bool ctrl,bool shift) {
         const int index=hit(p);
+        ctrl=ctrl || onTick(p);
         pickOnRelease=toggleOnRelease=false;
         pressPoint=p;
         if(index<0) {
@@ -763,7 +976,7 @@ struct Panel {
     RECT moveOrigin{};
     HWND preview{};
     int mode=Desktop, dpi=96, width=0,height=0,scroll=0,sel=-1,hover=-1,button=-1,grab=0;
-    HFONT normal{},bold{},miniSize{},symbol{};
+    HFONT normal{},bold{},miniSize{},symbol{},tickFont{},sizeFont{};
     NOTIFYICONDATAW nid{};
     UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
     int u(int n) const {return MulDiv(n,dpi,96);}
@@ -875,11 +1088,11 @@ struct Panel {
             SetWindowPos(h,nullptr,target.left,target.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     }
     int count() const {return int(model.files.size());}
-    int top() const {return u(owner?42:note?48:62);}
+    int top() const {return u(owner?42:note?48:detailed()?82:62);}
     int bottom() const {return height-u(owner?8:note?18:31);}
     int sizeIndex() const {return compact?listSize:gridSize;}
     int iconSize() const {return IconSizes[sizeIndex()];}
-    int row() const {return u(iconSize()+(compact?20:60));}
+    int row() const {return u(iconSize()+(compact?20:showsSizes()?74:60));}
     int cols() const {return compact?1:std::max(1,(width-u(24))/u(66+iconSize()));}
     int cell() const {return (width-u(24))/cols();}
     int contents() const {return photo?0:note?noteHeight:((count()+cols()-1)/cols())*row();}
@@ -897,7 +1110,7 @@ struct Panel {
     RECT action(int id) const {
         if(photo) return id==Menu?photoLayout().menu:RECT{};
         if(note) return id==Menu?RECT{width-u(42),u(5),width-u(10),u(37)}:RECT{};
-        int x=id==Back?u(10):width-u(id==Views?78:44);
+        int x=width-u(id==Views?78:44);
         return {x,u(11),x+u(32),u(43)};
     }
     int hit(POINT p) const {
@@ -907,8 +1120,11 @@ struct Panel {
     }
     int control(POINT p) const {
         if(owner) return -1;
-        for(int id:{Back,Views,Menu}) {
+        for(int id:{Views,Menu}) {
             RECT r=action(id); if(PtInRect(&r,p)) return id;
+        }
+        if(detailed()) for(int key:{ByName,ByDate,BySize}) {
+            RECT r=column(key); if(PtInRect(&r,p)) return ColumnMenu+key;
         }
         return -1;
     }
@@ -932,7 +1148,7 @@ struct Panel {
         paintAgain();
     }
     void clearFonts() {
-        for(auto f:{normal,bold,miniSize,symbol,noteFont}) if(f) DeleteObject(f);
+        for(auto f:{normal,bold,miniSize,symbol,tickFont,sizeFont,noteFont}) if(f) DeleteObject(f);
     }
     void fonts() {
         clearFonts();
@@ -942,7 +1158,12 @@ struct Panel {
         };
         normal=make(14,400,L"Segoe UI");bold=make(17,600,L"Segoe UI");
         noteFont=make(16,400,L"Segoe UI");
-        miniSize=make(12,400,L"Segoe UI");symbol=make(16,400,L"Segoe MDL2 Assets");
+        miniSize=make(12,400,L"Segoe UI");sizeFont=make(10,400,L"Segoe UI");symbol=make(16,400,L"Segoe MDL2 Assets");
+        tickFont=make(12,400,L"Segoe MDL2 Assets");
+        // 28 December 2028, 20:58 UTC: two digits in every part of the date.
+        constexpr ULONGLONG sample=135061234800000000;
+        dateWidth=measure(miniSize,dateText(sample,true))+u(14);
+        shortDateWidth=measure(miniSize,dateText(sample,false))+u(14);
     }
     ~Panel(){clearFonts();}
     int get(const wchar_t *key,int def) const {
@@ -965,6 +1186,8 @@ struct Panel {
         put(L"Theme",std::to_wstring(theme));
         put(L"Transparency",std::to_wstring(transparency));put(L"Blur",std::to_wstring(blur));
         put(L"GridIcon",std::to_wstring(gridSize));put(L"ListIcon",std::to_wstring(listSize));
+        put(L"Sort",std::to_wstring(sortKey));put(L"SortDown",std::to_wstring(sortDown));
+        put(L"ListSizes",std::to_wstring(listSizes));put(L"GridSizes",std::to_wstring(gridSizes));
         put(L"Path",path);
         // Clear these when a folder takes over the section of a removed note.
         auto noteValue=[&](const wchar_t* key,const wstring& value) {
@@ -1009,6 +1232,9 @@ struct Panel {
         blur=get(L"Blur",1)!=0;
         gridSize=std::clamp(get(L"GridIcon",2),0,LastSize);
         listSize=std::clamp(get(L"ListIcon",0),0,LastSize);
+        sortKey=std::clamp(get(L"Sort",ByName),int(ByName),SortKeyCount-1);
+        sortDown=get(L"SortDown",0)!=0;
+        listSizes=get(L"ListSizes",board->listSizes)!=0;gridSizes=get(L"GridSizes",board->gridSizes)!=0;
         mode=std::clamp(get(L"Mode",Desktop),int(Desktop),int(Top));
     }
     void navigate(wstring dest,bool remember=true) {
@@ -1024,17 +1250,32 @@ struct Panel {
             model=Result{};scroll=0;sel=mark=hover=-1;
             path=std::move(dest);
         }
+        for(auto& known:measured) if(parent(known.first)==path) known.second.stale=true;
         busy=true; directory.request(path);paintAgain();
     }
     void update() {
         auto next=directory.take(); if(!next) return;
+        fillSizes(next->files);
+        if(sortKey!=ByName || sortDown) sortEntries(next->files,sortKey,sortDown);
+        // New dates and sizes alone must not close an open list or move anything.
+        const bool same=!busy && next->error==model.error &&
+            std::equal(next->files.begin(),next->files.end(),model.files.begin(),model.files.end(),
+                [](const Entry& a,const Entry& b) {return a.dir==b.dir && a.name==b.name;});
+        if(same) {model=std::move(*next);requestSizes();paintAgain();return;}
+        busy=false;
+        show(std::move(*next));
+        requestSizes();
+        if(owner) placeFlyout();
+        setScroll(scroll);
+    }
+    void show(Result next) {
         // Items keep their selection by name, since their places may change.
         auto nameAt=[this](int i) {return i>=0 && i<count()?model.files[i].name:wstring();};
         const wstring current=nameAt(sel),fixed=nameAt(mark);
         std::unordered_set<wstring> chosen,base;
         for(int i:picked) chosen.insert(nameAt(i));
         for(int i:bandBase) base.insert(nameAt(i));
-        model=std::move(*next);busy=false;sel=mark=-1;
+        model=std::move(next);sel=mark=-1;
         picked.clear();bandBase.clear();
         for(int i=0;i<count();++i) {
             const auto& name=model.files[i].name;
@@ -1043,8 +1284,6 @@ struct Panel {
             if(chosen.count(name)) picked.insert(i);
             if(base.count(name)) bandBase.insert(i);
         }
-        if(owner) placeFlyout();
-        setScroll(scroll);
     }
     void closeChild() {
         KillTimer(h,HoverTimer);
@@ -1086,7 +1325,7 @@ struct Panel {
         GetCursorPos(&cursor);
         if(WindowFromPoint(cursor)!=h || hover<0 || hover>=count() || hover==expanded) return;
         POINT local=cursor;ScreenToClient(h,&local);
-        if(hit(local)!=hover || !model.files[hover].dir) return;
+        if(hit(local)!=hover || onTick(local) || !model.files[hover].dir) return;
         closeChild();
         auto next=std::make_unique<Panel>();
         next->owner=this;
@@ -1177,7 +1416,7 @@ struct Panel {
         else fill(dc,{0,0,width,height},colors().base);
         if(owner) {
             label(dc,bold,title(path),{u(16),0,width-u(12),u(39)},colors().accent);
-            fill(dc,{u(12),top()-u(4),width-u(12),top()-u(4)+1},colors().line);
+            divider(dc,u(12),top()-u(4));
         } else paintHeader(dc);
         paintContents(dc);
         if(owner) return;
@@ -1216,6 +1455,11 @@ struct Panel {
         const auto& c=colors();
         roundBox(dc,r,active?c.selection:c.hover,u(c.radius));
     }
+    // Liquid Glass has no dividers, and those of Mica are translucent.
+    void divider(HDC dc,int margin,int y) {
+        const RECT r{margin,y,width-margin,y+1};
+        if(theme!=LiquidGlass && !surface.veil(dc,r,0.16)) fill(dc,r,colors().line);
+    }
     void paintHeader(HDC dc) {
         const auto& c=colors();
         if(note) {
@@ -1226,16 +1470,19 @@ struct Panel {
             label(dc,bold,heading(),titleBox(),c.text);
             return;
         }
-        fill(dc,{u(15),u(53),width-u(15),u(53)+1},c.line);
-        fill(dc,{u(15),bottom()+u(3),width-u(15),bottom()+u(3)+1},c.line);
-        for(int id:{Back,Views,Menu}) {
+        // The buttons of Liquid Glass share a raised capsule.
+        if(theme==LiquidGlass)
+            surface.liquid(dc,{width-u(80),u(9),width-u(10),u(45)},u(18),RGB(255,255,255),0.16,0.8,true);
+        divider(dc,u(15),u(53));
+        divider(dc,u(15),bottom()+u(3));
+        for(int id:{Views,Menu}) {
             RECT r=action(id);
             if(id==button) tile(dc,r,false);
-            const wchar_t *glyph=id==Back?(history.empty()?L"\xE74A":L"\xE72B"):
-                  id==Views?(compact?L"\xE80A":L"\xEA37"):L"\xE712";
+            const wchar_t* glyph=id==Views?(compact?L"\xE80A":L"\xEA37"):L"\xE712";
             label(dc,symbol,glyph,r,c.dim,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
         label(dc,bold,heading(),titleBox(),c.text);
+        if(detailed()) paintColumns(dc);
     }
     void paintContents(HDC dc) {
         const auto& c=colors();
@@ -1252,26 +1499,46 @@ struct Panel {
             return;
         }
         int first=scroll/row()*cols();
+        const bool details=detailed();
+        const auto shown=details?columns():Columns{};
+        const RECT dates=column(ByDate),sizes=column(BySize);
         for(int i=first;i<count();++i) {
             RECT r=box(i);if(r.top>=bottom())break;
             auto& f=model.files[i];
+            const wstring name=shownName(f);
             const bool chosen=picked.count(i)!=0;
             if(chosen || i==hover || i==expanded || i==dropItem)
                 tile(dc,{r.left+u(2),r.top+u(1),r.right-u(2),r.bottom-u(1)},chosen || i==dropItem);
             int size=u(iconSize());
-            int x=compact?r.left+u(owner && opensLeft?24:12):(r.left+r.right-size)/2;
+            int x=compact?r.left+u(!owner?32:opensLeft?24:12):(r.left+r.right-size)/2;
             int y=r.top+u(10);
             icons.draw(dc,x,y,size,path,f);
+            if(!owner && (chosen || i==hover)) paintTick(dc,i,chosen);
             if(compact) {
-                label(dc,normal,f.name,{x+size+u(10),r.top,r.right-u(owner && f.dir && !opensLeft?26:8),r.bottom},c.text);
+                label(dc,normal,name,{x+size+u(10),r.top,r.right-u(owner && f.dir && !opensLeft?26:8)-shown.date-shown.size,r.bottom},c.text);
+                constexpr UINT right=DT_RIGHT|DT_VCENTER|DT_SINGLELINE;
+                if(shown.date) label(dc,miniSize,dateText(f.time,shown.time),{dates.left,r.top,dates.right,r.bottom},c.dim,right);
+                if(shown.size) label(dc,miniSize,sizeLabel(f),{sizes.left,r.top,sizes.right,r.bottom},c.dim,right);
                 if(owner && f.dir) {
                     int arrow=opensLeft?r.left:r.right-u(20);
                     label(dc,symbol,opensLeft?L"\xE76B":L"\xE76C",{arrow,r.top,arrow+u(20),r.bottom},c.dim);
                 }
             }
             else {
-                RECT txt{r.left+u(5),y+size+u(5),r.right-u(5),r.bottom-u(7)};
-                label(dc,normal,f.name,txt,c.text,DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS);
+                const bool withSize=showsSizes();
+                constexpr UINT format=DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_END_ELLIPSIS;
+                RECT txt{r.left+u(5),y+size+u(5),r.right-u(5),r.bottom-u(withSize?21:7)};
+                label(dc,normal,name,txt,c.text,format);
+                if(withSize) {
+                    // The size follows the name, which takes one or two lines.
+                    RECT used=txt;
+                    auto old=SelectObject(dc,normal);
+                    DrawTextW(dc,name.c_str(),int(name.size()),&used,format|DT_NOPREFIX|DT_CALCRECT);
+                    SelectObject(dc,old);
+                    const int line=std::min(used.bottom,txt.bottom);
+                    constexpr COLORREF blue=RGB(140,205,255);
+                    label(dc,sizeFont,sizeLabel(f),{txt.left,line,txt.right,line+u(14)},blue,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+                }
             }
         }
         if(!count()) {
@@ -1295,7 +1562,7 @@ struct Panel {
             fill(dc,{r.left,r.top,r.left+line,r.bottom},c.accent);fill(dc,{r.right-line,r.top,r.right,r.bottom},c.accent);
         }
         RestoreDC(dc,saved);
-        if(limit()>0) roundBox(dc,thumb(),c.dim,u(4));
+        if(limit()>0 && !surface.liquid(dc,thumb(),u(4),c.text,0.4)) roundBox(dc,thumb(),c.dim,u(4));
         if(dropping && dropItem<0) {
             const RECT r{u(6),top()-u(4),width-u(6),bottom()};
             fill(dc,{r.left,r.top,r.right,r.top+u(2)},c.accent);fill(dc,{r.left,r.bottom-u(2),r.right,r.bottom},c.accent);
@@ -1319,12 +1586,14 @@ struct Panel {
     }
     void paintFolderStatus(HDC dc,int cy) {
         const auto& c=colors();
-        roundBox(dc,{u(18),cy-u(3),u(24),cy+u(3)},busy?c.dim:model.watching&&!model.error?c.accent:RGB(252,179,97),u(6));
+        const RECT dot{u(18),cy-u(3),u(24),cy+u(3)};
+        const COLORREF state=busy?c.dim:model.watching&&!model.error?c.accent:RGB(252,179,97);
+        if(!surface.liquid(dc,dot,u(3),state,1)) roundBox(dc,dot,state,u(6));
         wstring msg=busy?wstring(tr(Text::Loading)):
             model.error?wstring(tr(Text::AccessError))+L" · "+std::to_wstring(model.error):
             tr(Text::ItemCount,std::to_wstring(count()));
         if(!busy && !model.error && !model.watching) msg+=L" · "+wstring(tr(Text::RefreshHint));
-        if(picked.size()==1) msg+=L"   /   "+model.files[*picked.begin()].name;
+        if(picked.size()==1) msg+=L"   /   "+shownName(model.files[*picked.begin()]);
         else if(picked.size()>1) msg+=L"   /   "+tr(Text::SelectedCount,std::to_wstring(picked.size()));
         label(dc,miniSize,msg,{u(31),cy-u(12),width-u(105),cy+u(12)},c.dim);
         label(dc,miniSize,tr(mode==Desktop?Text::StatusDesktop:mode==Top?Text::StatusTop:Text::StatusWindow),
@@ -1343,12 +1612,11 @@ struct Panel {
         if(temporary || !board || board->widgets.empty() || board->widgets.front().get()!=this) return;
         nid.cbSize=sizeof nid;nid.hWnd=h;nid.uID=1;nid.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
         nid.uCallbackMessage=Tray;
-        nid.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
-        SHSTOCKICONINFO si{};si.cbSize=sizeof si;
-        if(SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER,SHGSI_ICON|SHGSI_SMALLICON,&si))) nid.hIcon=si.hIcon;
+        const HICON icon=appIcon(GetSystemMetrics(SM_CXSMICON));
+        nid.hIcon=icon?icon:LoadIconW(nullptr,IDI_APPLICATION);
         wcscpy_s(nid.szTip,AppName);
         trayAdded=Shell_NotifyIconW(NIM_ADD,&nid)!=FALSE;
-        if(si.hIcon) DestroyIcon(si.hIcon);
+        if(icon) DestroyIcon(icon);
     }
     void loadPhoto() {
         photoImage.reset();
@@ -1572,7 +1840,7 @@ struct Panel {
         }
         if(note) {
             // Folder commands have no meaning here.
-            if(command>=SizeMenu && command<ThemeMenu+ThemeCount) return;
+            if((command>=SizeMenu && command<ThemeMenu+ThemeCount) || command>=SortMenu) return;
             switch(command) {
             case Back:case Up:case Choose:case Explorer:case Refresh:case Reveal:
             case List:case Grid:case Views:return;
@@ -1597,6 +1865,20 @@ struct Panel {
             blur=command==BlurOn;
             applySurface();
             paintAgain();save();return;
+        }
+        if(command==ShowSizes) {
+            setSizes(compact,!showsSizes());
+            reveal();return;
+        }
+        if(command>=SortMenu) {
+            const int key=command-(command>=ColumnMenu?ColumnMenu:SortMenu);
+            if(command==SortUp || command==SortDown) sortBy(sortKey,command==SortDown);
+            // Clicking the same column again reverses it. A new order starts
+            // with the latest or the largest file.
+            else if(key==sortKey) {if(command>=ColumnMenu) sortBy(key,!sortDown);}
+            else if(key<SortKeyCount) sortBy(key,key==ByDate || key==BySize);
+            requestSizes();
+            save();return;
         }
         if(command>=SizeMenu && command<=SizeMenu+LastSize) {
             (compact?listSize:gridSize)=command-SizeMenu;
@@ -1675,7 +1957,7 @@ struct Panel {
         case Refresh: navigate(path,false);break;
         case List: case Grid: case Views:
             compact=command==Views?!compact:command==List;
-            setScroll(0);reveal();break;
+            requestSizes();setScroll(0);reveal();break;
         case Desktop: case Floating: case Top:
             mode=command;position();break;
         case Quit: PostQuitMessage(0);return;
@@ -1719,6 +2001,14 @@ struct Panel {
         add(Explorer,Text::Explore,L"Ctrl+E");
         add(Up,Text::ParentFolder,L"Alt+↑");add(Refresh,Text::Refresh,L"F5");sep();
         add(Grid,Text::IconGrid,L"",!compact);add(List,Text::CompactList,L"",compact);
+        HMENU orders=CreatePopupMenu();
+        constexpr Text keys[SortKeyCount]={Text::SortName,Text::SortDate,Text::SortSize,Text::SortType};
+        for(int i=0;i<SortKeyCount;++i) item(orders,SortMenu+i,tr(keys[i]),i==sortKey);
+        AppendMenuW(orders,MF_SEPARATOR,0,nullptr);
+        item(orders,SortUp,tr(Text::Ascending),!sortDown);
+        item(orders,SortDown,tr(Text::Descending),sortDown);
+        submenu(orders,Text::SortBy);
+        add(ShowSizes,Text::ShowSizes,L"",showsSizes());
         HMENU sizes=CreatePopupMenu();
         for(int i=0;i<=LastSize;++i) {
             wstring caption=std::to_wstring(IconSizes[i])+L" px";
@@ -1784,7 +2074,7 @@ struct Panel {
             if(!owner) enableDrop();
             if(note) {busy=false;return 0;}
             if(photo) {busy=false;loadPhoto();return 0;}
-            directory.start(h);icons.start(h);
+            directory.start(h);icons.start(h);sizer.start(h,FolderSized);
             navigate(path,false);return 0;
         }
         case DesktopOrderChanged:
@@ -1796,6 +2086,7 @@ struct Panel {
             if(rootPanel()->activeMenu) return 0;
             if(wp==BandTimer && banding) scrollBand();
             if(wp==HoverTimer) openChild();
+            if(wp==SizeTimer) requestSizes();
             if(wp==LeaveTimer) checkPointer();
             return 0;
         case OpenFlyoutItem:
@@ -1906,6 +2197,7 @@ struct Panel {
             if(!rootPanel()->activeMenu) update();
             return 0;
         case Icons:paintAgain();return 0;
+        case FolderSized:takeSizes();return 0;
         case WM_LBUTTONDOWN: {
             closeChild();
             if(owner && !(limit() && p.x>=width-u(14) && p.y>=top() && p.y<bottom())) {
@@ -1930,9 +2222,10 @@ struct Panel {
         }
         case WM_LBUTTONDBLCLK:
             if(photo && photoImage && !onTitle(p) && control(p)<0) {execute(Open);return 0;}
+            if(control(p)>=ColumnMenu) {execute(control(p));return 0;}
             if(owner || !folder() || hit(p)<0) return 0;
-            // Quick clicks with Ctrl or Shift keep changing the selection.
-            if(wp&(MK_CONTROL|MK_SHIFT)) pressItem(p,(wp&MK_CONTROL)!=0,(wp&MK_SHIFT)!=0);
+            // Quick clicks with Ctrl or Shift, or on a check box, keep changing the selection.
+            if((wp&(MK_CONTROL|MK_SHIFT)) || onTick(p)) pressItem(p,(wp&MK_CONTROL)!=0,(wp&MK_SHIFT)!=0);
             else if(picked.count(hit(p))) execute(Open);
             return 0;
         case WM_SETCURSOR: {
@@ -1977,21 +2270,23 @@ struct Panel {
             }
             if(!tracking) {
                 TRACKMOUSEEVENT ev{sizeof ev,TME_LEAVE,h,0};TrackMouseEvent(&ev);tracking=true;
+                if(!busy) requestSizes(true);
                 if(photo) paintAgain();
             }
             int item=hit(p),btn=control(p);
-            if(item!=hover) {
+            const bool overTick=onTick(p);
+            if(item!=hover || overTick!=tickHover) {
                 leaveSince=0;
                 KillTimer(h,HoverTimer);
-                if(item>=0 && model.files[item].dir && item!=expanded && !(wp&MK_LBUTTON))
+                if(item>=0 && model.files[item].dir && item!=expanded && !overTick && !(wp&MK_LBUTTON))
                     SetTimer(h,HoverTimer,owner?300:400,nullptr);
             }
-            if(hover!=item||button!=btn){hover=item;button=btn;paintAgain();}
+            if(hover!=item||button!=btn||tickHover!=overTick){hover=item;button=btn;tickHover=overTick;paintAgain();}
             return 0;
         }
         case WM_MOUSELEAVE:
             KillTimer(h,HoverTimer);
-            tracking=false;hover=button=-1;paintAgain();return 0;
+            tracking=tickHover=false;hover=button=-1;paintAgain();return 0;
         case WM_MOUSEWHEEL:
             if(rootPanel()->activeMenu) return 0;
             if(!owner && (GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)) {
@@ -2107,6 +2402,7 @@ bool Board::create(const wstring& folder,bool restore,HWND source,Kind kind) {
     Panel& p=*widget;
     p.board=this;
     p.temporary=temporary;
+    p.listSizes=listSizes;p.gridSizes=gridSizes;
     p.section=sectionName(widgets.size());
     p.path=folder;
     p.note=kind==Kind::Note;
@@ -2249,6 +2545,7 @@ int Board::run(HINSTANCE instance,int show,int argc,LPWSTR* argv) {
     WNDCLASSW wc{};
     wc.style=CS_DBLCLKS;wc.hInstance=instance;wc.lpfnWndProc=Panel::proc;wc.lpszClassName=ClassName;
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+    wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(AppIcon));
     if(!RegisterClassW(&wc))return 1;
     temporary=argv && argc>=2;
     selectLanguage(savedLanguage(join(known(FOLDERID_LocalAppData),L"WinFolderView\\panel.ini")));

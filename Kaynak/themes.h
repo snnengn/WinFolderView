@@ -18,11 +18,11 @@ constexpr Palette palettes[ThemeCount]={
     {L"Klasik",RGB(24,29,39),RGB(48,56,70),RGB(236,241,249),RGB(162,176,196),
         RGB(100,211,203),RGB(41,51,66),RGB(37,73,80),DWMWA_COLOR_DEFAULT,12},
     {L"Fluent · Mika",RGB(34,34,37),RGB(66,66,71),RGB(251,251,251),RGB(200,200,207),
-        RGB(136,211,255),RGB(60,60,65),RGB(41,66,87),RGB(77,77,83),8},
+        RGB(136,211,255),RGB(60,60,65),RGB(41,66,87),DWMWA_COLOR_NONE,8},
     {L"Fluent · Akrilik",RGB(13,46,57),RGB(75,114,124),RGB(247,253,255),RGB(195,227,233),
         RGB(132,247,229),RGB(47,84,95),RGB(28,90,91),RGB(100,151,162),12},
-    {L"Liquid Glass",RGB(184,211,240),RGB(237,248,255),RGB(16,35,60),RGB(49,72,101),
-        RGB(9,81,166),RGB(227,243,255),RGB(182,220,255),RGB(241,250,255),30},
+    {L"Liquid Glass",RGB(30,32,38),RGB(92,95,104),RGB(255,255,255),RGB(226,228,234),
+        RGB(120,196,255),RGB(255,255,255),RGB(10,132,255),DWMWA_COLOR_NONE,32},
     {L"Glassmorphism",RGB(40,32,78),RGB(122,112,169),RGB(253,250,255),RGB(221,217,246),
         RGB(242,221,255),RGB(82,73,130),RGB(95,73,154),RGB(162,149,205),20}
 };
@@ -42,7 +42,7 @@ constexpr Palette photoPalette{L"Photo",RGB(250,249,245),RGB(210,208,200),RGB(52
     RGB(100,180,240),RGB(236,234,228),RGB(224,222,214),RGB(210,208,200),0};
 
 // Typical background alpha of each theme, before its highlights are added.
-constexpr int themeAlpha[ThemeCount]={255,72,104,125,176};
+constexpr int themeAlpha[ThemeCount]={255,72,104,145,176};
 constexpr int ThemeDefault=-1;
 
 // Closest step in the transparency menu to the theme's own appearance.
@@ -74,6 +74,9 @@ class ThemeSurface {
     int width=0,height=0,dpi=0;
     int transparency=ThemeDefault;
     std::vector<DWORD> tint;
+    // This frame's background: the tint with the glass shapes on it. Pixels
+    // that still match it when the frame is done stay translucent.
+    std::vector<DWORD> plain;
     // Text is kept apart from the background so its edges stay smooth over
     // any backdrop: colour with coverage, and a soft contrasting shadow.
     std::vector<DWORD> ink;
@@ -82,6 +85,18 @@ class ThemeSurface {
     static double glow(double x,double y) {
         double amount=std::max(0.0,1.0-x*x-y*y);
         return amount*amount;
+    }
+    // Distance inwards from a rounded rectangle's edge, and the edge's direction.
+    struct Edge {double depth,x,y;};
+    static Edge edgeAt(double px,double py,double w,double ht,double radius) {
+        const double cx=px-w/2,cy=py-ht/2;
+        const double qx=std::abs(cx)-(w/2-radius),qy=std::abs(cy)-(ht/2-radius);
+        const double sx=cx<0?-1:1,sy=cy<0?-1:1;
+        if(qx>0 && qy>0) {
+            const double length=std::hypot(qx,qy);
+            return {radius-length,sx*qx/length,sy*qy/length};
+        }
+        return qx>qy?Edge{radius-qx,sx,0}:Edge{radius-qy,0,sy};
     }
     static DWORD color(double red,double green,double blue,double alpha) {
         auto byte=[](double value){return DWORD(std::clamp(value,0.0,255.0));};
@@ -104,8 +119,11 @@ class ThemeSurface {
                 switch(theme) {
                 case Mica: {
                     double light=8*(1-v)+4*u;
-                    r+=light;g+=light;b+=light+2;
-                    alpha=72;
+                    // Windows can only draw a solid border, so a faint line is
+                    // part of the background instead.
+                    const double rim=std::clamp(1.5-edgeAt(x+0.5,y+0.5,w,ht,8/unit).depth*unit,0.0,1.0);
+                    r+=light+40*rim;g+=light+40*rim;b+=light+2+40*rim;
+                    alpha=themeAlpha[Mica]+22*rim;
                     break;
                 }
                 case Acrylic: {
@@ -115,14 +133,18 @@ class ThemeSurface {
                     break;
                 }
                 case LiquidGlass: {
-                    double sky=glow(u-0.05,v-0.2);
-                    double violet=glow((u-1.0)*1.6,(v-0.75)*1.4);
-                    double reflection=glow((v-0.9+0.65*u*u)*3.5,0);
-                    double rim=std::max(0.0,1-edge/9);
-                    double shine=24*sky+19*reflection+rim*rim*48;
-                    r+=shine+violet*35;g+=shine-violet*9;b+=shine*0.65;
-                    alpha=125+rim*rim*115+reflection*32;
-                    if(edge<1) {r=249;g=254;b=255;alpha=238;}
+                    // Smoked, neutral glass that keeps white text readable. Light catches the two corners that
+                    // face it and its opposite, as on a thick polished edge.
+                    const Edge e=edgeAt(x+0.5,y+0.5,w,ht,8/unit);
+                    const double depth=e.depth*unit;
+                    const double facing=std::abs(e.x*0.55+e.y*0.835);
+                    const double rim=std::clamp(1.6-depth,0.0,1.0)*(0.4+0.6*facing);
+                    const double bend=std::exp(-depth*depth/40)*(0.1+0.25*facing);
+                    const double shade=std::exp(-(depth-11)*(depth-11)/30);
+                    const double light=10*(1-v)-9*shade;
+                    r+=light;g+=light;b+=light;
+                    r+=(255-r)*std::max(rim,bend);g+=(255-g)*std::max(rim,bend);b+=(255-b)*std::max(rim,bend);
+                    alpha=themeAlpha[LiquidGlass]+(255-themeAlpha[LiquidGlass])*std::max(rim*0.95,bend*0.55);
                     break;
                 }
                 case Glassmorphism: {
@@ -151,9 +173,11 @@ class ThemeSurface {
 public:
     void apply(HWND h,Theme value,int transparencyValue,bool blur,const Palette& look) {
         theme=value;palette=&look;transparency=transparencyValue;
-        const bool custom=transparency!=ThemeDefault;
+        // The system materials turn solid behind an inactive window, so Liquid
+        // Glass always uses the live blur.
+        const bool custom=transparency!=ThemeDefault || theme==LiquidGlass;
         tint.clear();
-        BOOL dark=theme!=LiquidGlass;
+        BOOL dark=TRUE;
         DwmSetWindowAttribute(h,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof dark);
         COLORREF border=palette->border;
         DwmSetWindowAttribute(h,DWMWA_BORDER_COLOR,&border,sizeof border);
@@ -174,7 +198,8 @@ public:
     void background(DWORD* pixels,int w,int ht,int scale) {
         if(tint.empty() || width!=w || height!=ht || dpi!=scale) build(w,ht,scale);
         std::copy(tint.begin(),tint.end(),pixels);
-        ink.assign(transparency==ThemeDefault?0:tint.size(),0);
+        plain=tint;
+        ink.assign(transparency==ThemeDefault && theme!=LiquidGlass?0:tint.size(),0);
         shadow.assign(ink.size(),0);
     }
     bool text(HDC dc,HFONT font,const std::wstring& value,RECT r,COLORREF front,UINT format) {
@@ -223,7 +248,7 @@ public:
             blurred.swap(pass);
         };
         for(int i=0;i<2;++i) {box(1,w,w,ht);box(w,ht,1,w);}
-        const double strength=std::min(1.0,transparency/40.0);
+        const double strength=transparency==ThemeDefault?0.5:std::min(1.0,transparency/40.0);
         for(int y=clip.top;y<clip.bottom;++y) for(int x=clip.left;x<clip.right;++x) {
             const size_t from=size_t(y-area.top)*w+(x-area.left),to=size_t(y)*width+x;
             auto dark=BYTE(std::min(105.0,blurred[from]*1.2)*strength);
@@ -233,8 +258,74 @@ public:
         }
         return true;
     }
-    bool glassTile(HDC dc,RECT r,bool active) const {
-        if(theme!=LiquidGlass && theme!=Glassmorphism) return false;
+    // A translucent white area, used for faint lines in the Mica theme.
+    bool veil(HDC dc,RECT r,double strength) {
+        DIBSECTION dib{};
+        if(theme!=Mica || GetObjectW(GetCurrentObject(dc,OBJ_BITMAP),sizeof dib,&dib)!=sizeof dib ||
+           !dib.dsBm.bmBits || dib.dsBm.bmHeight!=height || dib.dsBm.bmWidth!=width || dib.dsBm.bmBitsPixel!=32)
+            return false;
+        RECT clip{};
+        GetClipBox(dc,&clip);
+        if(!IntersectRect(&clip,&clip,&r)) return true;
+        GdiFlush();
+        auto pixels=static_cast<DWORD*>(dib.dsBm.bmBits);
+        for(int y=clip.top;y<clip.bottom;++y) for(int x=clip.left;x<clip.right;++x) {
+            auto& pixel=pixels[size_t(y)*width+x];
+            auto& behind=plain[size_t(y)*width+x];
+            auto mix=[&](int shift) {const double value=(pixel>>shift)&255;return value+(255-value)*strength;};
+            const DWORD result=color(mix(16),mix(8),mix(0),mix(24));
+            if(pixel==behind) behind=result;
+            pixel=result;
+        }
+        return true;
+    }
+    // A smooth shape of coloured glass over the background, for Liquid Glass.
+    bool liquid(HDC dc,RECT r,double radius,COLORREF front,double strength,double shine=0,bool raised=false) {
+        if(theme!=LiquidGlass) return false;
+        DIBSECTION dib{};
+        if(GetObjectW(GetCurrentObject(dc,OBJ_BITMAP),sizeof dib,&dib)!=sizeof dib ||
+           !dib.dsBm.bmBits || dib.dsBm.bmHeight!=height || dib.dsBm.bmWidth!=width || dib.dsBm.bmBitsPixel!=32)
+            return false;
+        const double scale=dpi/96.0;
+        const int w=r.right-r.left,ht=r.bottom-r.top,reach=raised?int(7*scale):1;
+        radius=std::min(radius,std::min(w,ht)*0.5);
+        RECT clip{},area=r;
+        InflateRect(&area,reach,reach);
+        GetClipBox(dc,&clip);
+        if(!IntersectRect(&clip,&clip,&area)) return true;
+        GdiFlush();
+        auto pixels=static_cast<DWORD*>(dib.dsBm.bmBits);
+        for(int y=clip.top;y<clip.bottom;++y) for(int x=clip.left;x<clip.right;++x) {
+            const Edge e=edgeAt(x-r.left+0.5,y-r.top+0.5,w,ht,radius);
+            const double cover=std::clamp(e.depth+0.5,0.0,1.0);
+            auto& pixel=pixels[size_t(y)*width+x];
+            double red=(pixel>>16)&255,green=(pixel>>8)&255,blue=pixel&255,alpha=pixel>>24;
+            auto mix=[&](double tr,double tg,double tb,double amount) {
+                red+=(tr-red)*amount;green+=(tg-green)*amount;blue+=(tb-blue)*amount;
+                alpha+=(255-alpha)*amount;
+            };
+            if(raised && cover<1) {
+                const double fade=std::max(0.0,1+(e.depth-e.y*scale*-1.5)/(6*scale));
+                mix(30,34,48,0.16*fade*fade*(1-cover));
+            }
+            if(cover<=0 && !raised) continue;
+            mix(GetRValue(front),GetGValue(front),GetBValue(front),strength*cover);
+            if(shine>0) {
+                const double facing=std::abs(e.x*0.55+e.y*0.835);
+                const double rim=std::clamp(1.5-e.depth/scale,0.0,1.0);
+                mix(255,255,255,cover*shine*rim*(0.3+0.7*facing));
+            }
+            const DWORD result=color(red,green,blue,alpha);
+            auto& behind=plain[size_t(y)*width+x];
+            if(pixel==behind) behind=result;
+            pixel=result;
+        }
+        return true;
+    }
+    bool glassTile(HDC dc,RECT r,bool active) {
+        if(theme==LiquidGlass)
+            return liquid(dc,r,palette->radius*dpi/192.0,active?palette->selection:palette->hover,active?0.45:0.13,active?0.7:0);
+        if(theme!=Glassmorphism) return false;
         DIBSECTION dib{};
         if(GetObjectW(GetCurrentObject(dc,OBJ_BITMAP),sizeof dib,&dib)!=sizeof dib ||
            !dib.dsBm.bmBits || dib.dsBm.bmHeight!=height || dib.dsBm.bmWidth!=width || dib.dsBm.bmBitsPixel!=32)
@@ -259,7 +350,7 @@ public:
                 auto& pixel=pixels[size_t(y)*width+x];
                 double coverage=std::clamp(depth+0.5,0.0,1.0);
                 double rim=std::clamp(1.5-depth/scale,0.0,1.0);
-                double shine=theme==LiquidGlass?0.42*glow(0,v*2.3)+0.22*glow(0,(1-v)*6):0.08*(1-v);
+                double shine=0.08*(1-v);
                 shine+=rim*(0.75-0.4*v);
                 shine=std::min(shine,1.0);
                 auto channel=[&](int back,int front) {
@@ -278,7 +369,7 @@ public:
         // background pixels should reveal the material behind the window.
         for(size_t i=0;i<tint.size();++i) {
             DWORD pixel=pixels[i];
-            if(!live || !backdrop || pixel!=tint[i]) {
+            if(!live || !backdrop || pixel!=plain[i]) {
                 pixels[i]=pixel|0xff000000;
                 continue;
             }
