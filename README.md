@@ -1,0 +1,87 @@
+# WinFolderView
+
+**Your folders, notes and photos, right on the Windows desktop.**
+
+English · [Türkçe](README.tr.md)
+
+![Folder widgets, sticky notes and taped photos on a desktop](docs/screenshot.png)
+
+WinFolderView replaces the clutter of desktop icons with widgets. Each one shows the live contents of a folder, holds a quick note, or displays a photo stuck on with tape. It is a small native program with no installer and no administrator rights needed.
+
+## Widgets
+
+**Folders**
+- Browse and open files without leaving the desktop. Changes in the folder appear on their own.
+- Rest the pointer on a subfolder to look inside it.
+- Icon grid or compact list, with icons from 16 to 96 px.
+- The classic Windows context menu works in the pop-up folder lists.
+
+**Sticky notes**
+- Click the paper and write. Text is saved as you type.
+- Five paper colors.
+
+**Photos**
+- Tilted prints with a white border, a strip of tape and a handwritten-style caption.
+- Turned the right way up automatically, using the camera's orientation data.
+
+## Make it yours
+
+- Five folder themes: Classic, Mica, Acrylic, Liquid Glass and Glassmorphism
+- Adjustable transparency, with or without background blur, for folders and notes
+- Your own title for every widget: just click it
+- Widgets line up with each other as you move them, and can be locked in place
+- Each widget sits on the desktop, behaves like a normal window, or stays on top
+- Optional start with Windows
+- 11 languages: English, Chinese (Simplified), Hindi, Spanish, Arabic, French, Bengali, Portuguese, Indonesian, Urdu and Turkish
+
+## Get started
+
+There is no ready-made download yet, so build it from source. You need 64-bit Windows and [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with the C++ tools and a Windows SDK. The program is developed and tested on Windows 11.
+
+```bat
+git clone https://github.com/snnengn/WinFolderView.git
+cd WinFolderView
+Kaynak\build.cmd
+Kaynak\bin\WinFolderView.exe
+```
+
+The first widget shows your Desktop folder. Everything else is in its **⋯** menu.
+
+While the program runs, it hides the regular desktop icons. They come back when you close it, and you can turn this off in Settings.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+N` | Add folder widgets |
+| `Ctrl+Shift+N` | Add a sticky note |
+| `Ctrl+Shift+P` | Add photos |
+| `F2` | Change the title or caption |
+| `Ctrl+E` | Open the folder in File Explorer |
+| `Ctrl` + mouse wheel | Change the icon size |
+| `Shift` while dropping | Place a widget without aligning it |
+| `Ctrl+,` | Settings |
+| `Alt+F4` | Close all widgets |
+
+## Good to know
+
+- Folder widgets are for viewing and opening. Drag and drop is not supported, and hidden and system files are not shown.
+- Photos are not copied. If you move the file, choose it again.
+- Removing a note widget deletes its text. Removing a folder or photo widget leaves your files alone.
+- Settings and notes are stored in `%LOCALAPPDATA%\WinFolderView\panel.ini`.
+
+## Development
+
+The program is written in C++17 with the Win32 API and has no third-party dependencies. The source is in [`Kaynak`](Kaynak) (Turkish for "source"). To build and run the tests:
+
+```bat
+Kaynak\build.cmd test
+```
+
+A commit hook raises the version number on every commit. Turn it on once in your clone:
+
+```bat
+git config core.hooksPath .githooks
+```
+
+The translations have not been checked by native speakers yet, so corrections are welcome. All texts are in [`Kaynak/languages.h`](Kaynak/languages.h).
