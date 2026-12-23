@@ -38,14 +38,10 @@ WinFolderView, dağınık masaüstü simgelerinin yerine widget'lar koyar. Her w
 
 ## Başlangıç
 
-Henüz hazır bir indirme yok, programı kaynak koddan derlemeniz gerekir. 64 bit Windows ile C++ araçlarını ve Windows SDK'yı içeren [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) gerekir. Program Windows 11'de geliştirilip denenmiştir.
+1. **[Son sürümü indirin](https://github.com/snnengn/WinFolderView/releases/latest)** ve zip dosyasını bir klasöre çıkarın.
+2. `WinFolderView.exe` dosyasını çalıştırın.
 
-```bat
-git clone https://github.com/snnengn/WinFolderView.git
-cd WinFolderView
-Kaynak\build.cmd
-Kaynak\bin\WinFolderView.exe
-```
+64 bit Windows gerekir. Program Windows 11'de geliştirilip denenmiştir. Dijital olarak imzalı olmadığı için Windows “bilinmeyen yayıncı” uyarısı gösterebilir.
 
 İlk widget Masaüstü klasörünüzü gösterir. Diğer her şey **⋯** menüsündedir.
 
@@ -79,11 +75,15 @@ Ayrıntılı kullanım için [OKU.txt](OKU.txt) dosyasına bakın.
 
 ## Geliştirme
 
-Program C++17 ve Win32 API ile yazılmıştır, üçüncü taraf bağımlılığı yoktur. Kaynak kod [`Kaynak`](Kaynak) klasöründedir. Derleyip testleri çalıştırmak için:
+Program C++17 ve Win32 API ile yazılmıştır, üçüncü taraf bağımlılığı yoktur. Kaynak kod [`Kaynak`](Kaynak) klasöründedir. Derlemek için C++ araçlarını ve Windows SDK'yı içeren [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) gerekir:
 
 ```bat
-Kaynak\build.cmd test
+git clone https://github.com/snnengn/WinFolderView.git
+cd WinFolderView
+Kaynak\build.cmd
 ```
+
+Program `Kaynak\bin` klasörüne yazılır. Testleri de çalıştırmak için `Kaynak\build.cmd test` kullanın.
 
 Bir commit kancası her commit'te sürüm numarasını artırır. Kendi kopyanızda bir kez etkinleştirin:
 
