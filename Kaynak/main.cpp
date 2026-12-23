@@ -22,25 +22,28 @@
 #include "themes.h"
 #include "languages.h"
 #include "version.h"
+#include "photo.h"
 
 #pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 using std::wstring;
 using std::vector;
 constexpr UINT Updated=WM_APP+1, Tray=WM_APP+2, Icons=WM_APP+3;
 constexpr UINT AddRequest=WM_APP+4, DesktopOrderChanged=WM_APP+5;
-constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3;
+constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4;
 constexpr UINT OpenFlyoutItem=WM_APP+6, ShowShellMenu=WM_APP+7;
-constexpr UINT TitleEdited=WM_APP+8;
+constexpr UINT TitleEdited=WM_APP+8, PhotoReady=WM_APP+9;
 constexpr int IconSizes[]={16,24,32,48,64,96};
 constexpr int LastSize=int(std::size(IconSizes))-1;
 constexpr int WidgetGap=16, AlignDistance=12, SpacingDistance=32, FineMove=5;
 constexpr int MinWidth=324, MinHeight=216;
+constexpr int NoteMinWidth=170, NoteMinHeight=130, NoteSize=264, NoteLimit=10000;
+constexpr int PhotoMinSize=140, PhotoSize=300;
 constexpr wchar_t ClassName[]=L"WinFolderView.Main.1";
 constexpr wchar_t AppName[]=L"WinFolderView";
 enum Command { Choose=101, Explorer, Refresh, Grid, List, Desktop, Floating, Top, Quit, 
                Open, Reveal, Copy, Up, Menu, Views, Back, AddWidget, RemoveWidget,
-               Pin, Rename, Settings, SizeMenu=200, ThemeMenu=300,
-               ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn };
+               Pin, Rename, Settings, AddNote, AddPhoto, Tilted, SizeMenu=200, ThemeMenu=300,
+               ThemeLook=400, TransparencyMenu, BlurOff=500, BlurOn, NoteColorMenu=600 };
 struct Entry { wstring name; bool dir; };
 struct Result {
     vector<Entry> files;
@@ -60,6 +63,25 @@ wstring parent(const wstring& path) {
 wstring title(const wstring& path) {
     auto p=path.find_last_of(L'\\');
     return p==wstring::npos || p+1==path.size()?path:path.substr(p+1);
+}
+// Settings files hold one line per value.
+wstring escapeLines(const wstring& value) {
+    wstring result;
+    for(wchar_t c:value) {
+        if(c==L'\\') result+=L"\\\\";
+        else if(c==L'\n') result+=L"\\n";
+        else if(c!=L'\r') result+=c;
+    }
+    return result;
+}
+wstring unescapeLines(const wstring& value) {
+    wstring result;
+    for(size_t i=0;i<value.size();++i) {
+        if(value[i]!=L'\\' || i+1==value.size()) result+=value[i];
+        else if(value[++i]==L'n') result+=L"\r\n";
+        else result+=value[i];
+    }
+    return result;
 }
 wstring known(REFKNOWNFOLDERID id) {
     PWSTR p=nullptr;
@@ -489,6 +511,7 @@ const wchar_t* themeName(Theme theme) {
            theme==Acrylic?tr(Text::Acrylic):palettes[theme].name;
 }
 
+enum class Kind {Folder,Note,Photo};
 struct Panel;
 struct SettingsWindow;
 struct Board {
@@ -507,7 +530,8 @@ struct Board {
             PostMessageW(eventTarget,DesktopOrderChanged,0,0);
     }
     void attachPrimary();
-    bool create(const wstring& folder,bool restore=false,HWND source=nullptr);
+    bool create(const wstring& folder,bool restore=false,HWND source=nullptr,Kind kind=Kind::Folder);
+    bool createNote(HWND source);
     void remove(Panel* panel);
     void saveLayout();
     void checkDesktop();
@@ -528,15 +552,38 @@ struct Board {
 struct Panel {
     HWND h{};
     Theme theme=Mica;
+    // A sticky note shows its own text instead of a folder.
+    bool note=false;
+    int noteColor=0,noteHeight=0;
+    wstring noteText;
+    HWND noteEdit=nullptr;
+    HFONT noteFont{};
+    RECT noteBox() const {return {u(16),top(),width-u(16),bottom()};}
+    bool onNote(POINT p) const {
+        return note && p.y>=top() && p.y<bottom() && !(limit() && p.x>=width-u(14));
+    }
+    int minWidth() const {return photo?PhotoMinSize:note?NoteMinWidth:MinWidth;}
+    int minHeight() const {return photo?PhotoMinSize:note?NoteMinHeight:MinHeight;}
+    // A photo keeps its file's location in "path" and its caption as the title.
+    bool photo=false,photoBusy=false,fitPhoto=false;
+    int photoTilt=-20; // tenths of a degree
+    UINT photoSerial=0;
+    std::shared_ptr<PhotoImage> photoImage;
+    bool folder() const {return !note && !photo;}
+    PhotoLayout photoLayout() const {return PhotoLayout(width,height,dpi,photoTilt);}
     // An empty custom title follows the current folder's name.
     wstring customTitle;
     HWND titleEdit=nullptr;
-    wstring heading() const {return customTitle.empty()?title(path):customTitle;}
-    RECT titleBox() const {return {u(48),u(11),action(Views).left-u(6),u(43)};}
+    wstring heading() const {return customTitle.empty() && !photo?note?wstring(tr(Text::Note)):title(path):customTitle;}
+    RECT titleBox() const {
+        if(photo) return photoLayout().caption;
+        return {u(note?16:48),u(note?5:11),action(note?Menu:Views).left-u(6),u(note?37:43)};
+    }
     // Only the words are clickable. The rest of the header moves the widget.
     bool onTitle(POINT p) const {
         RECT r=titleBox();
         if(owner || !PtInRect(&r,p)) return false;
+        if(photo) return true;
         HDC dc=GetDC(h);
         auto old=SelectObject(dc,bold);
         SIZE size{};
@@ -551,11 +598,16 @@ struct Panel {
     ThemeSurface surface;
     int transparency=ThemeDefault;
     bool blur=true,layeredText=false;
-    void applySurface() {surface.apply(h,theme,transparency,blur);}
+    void applySurface() {
+        if(photo) {preparePhotoWindow(h);return;}
+        surface.apply(h,theme,transparency,blur,colors());
+    }
     void inheritLook(const Panel& other) {
+        if(note!=other.note || photo!=other.photo) return;
+        noteColor=other.noteColor;
         theme=other.theme;transparency=other.transparency;blur=other.blur;
     }
-    const Palette& colors() const {return palettes[theme];}
+    const Palette& colors() const {return photo?photoPalette:note?notePalettes[noteColor]:palettes[theme];}
     Directory directory;
     IconCache icons;
     Result model;
@@ -594,8 +646,8 @@ struct Panel {
         bool upper=move || edge==WMSZ_TOP || edge==WMSZ_TOPLEFT || edge==WMSZ_TOPRIGHT;
         bool lower=move || edge==WMSZ_BOTTOM || edge==WMSZ_BOTTOMLEFT || edge==WMSZ_BOTTOMRIGHT;
         int distance=u(AlignDistance);
-        SnapAxis x{proposed.left,proposed.right,left,right,u(MinWidth),distance};
-        SnapAxis y{proposed.top,proposed.bottom,upper,lower,u(MinHeight),distance};
+        SnapAxis x{proposed.left,proposed.right,left,right,u(minWidth()),distance};
+        SnapAxis y{proposed.top,proposed.bottom,upper,lower,u(minHeight()),distance};
         int gap=u(WidgetGap);
         x.align(info.rcWork.left,info.rcWork.right,gap,true);
         y.align(info.rcWork.top,info.rcWork.bottom,gap,true);
@@ -689,14 +741,14 @@ struct Panel {
             SetWindowPos(h,nullptr,target.left,target.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     }
     int count() const {return int(model.files.size());}
-    int top() const {return u(owner?42:62);}
-    int bottom() const {return height-u(owner?8:31);}
+    int top() const {return u(owner?42:note?48:62);}
+    int bottom() const {return height-u(owner?8:note?18:31);}
     int sizeIndex() const {return compact?listSize:gridSize;}
     int iconSize() const {return IconSizes[sizeIndex()];}
     int row() const {return u(iconSize()+(compact?20:60));}
     int cols() const {return compact?1:std::max(1,(width-u(24))/u(66+iconSize()));}
     int cell() const {return (width-u(24))/cols();}
-    int contents() const {return ((count()+cols()-1)/cols())*row();}
+    int contents() const {return photo?0:note?noteHeight:((count()+cols()-1)/cols())*row();}
     int view() const {return std::max(1,bottom()-top());}
     int limit() const {return std::max(0,contents()-view());}
     RECT box(int i) const {
@@ -709,6 +761,8 @@ struct Panel {
         return {width-u(9),y,width-u(5),y+length};
     }
     RECT action(int id) const {
+        if(photo) return id==Menu?photoLayout().menu:RECT{};
+        if(note) return id==Menu?RECT{width-u(42),u(5),width-u(10),u(37)}:RECT{};
         int x=id==Back?u(10):width-u(id==Views?78:44);
         return {x,u(11),x+u(32),u(43)};
     }
@@ -738,7 +792,7 @@ struct Panel {
         paintAgain();
     }
     void clearFonts() {
-        for(auto f:{normal,bold,miniSize,symbol}) if(f) DeleteObject(f);
+        for(auto f:{normal,bold,miniSize,symbol,noteFont}) if(f) DeleteObject(f);
     }
     void fonts() {
         clearFonts();
@@ -747,6 +801,7 @@ struct Panel {
                 OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,face);
         };
         normal=make(14,400,L"Segoe UI");bold=make(17,600,L"Segoe UI");
+        noteFont=make(16,400,L"Segoe UI");
         miniSize=make(12,400,L"Segoe UI");symbol=make(16,400,L"Segoe MDL2 Assets");
     }
     ~Panel(){clearFonts();}
@@ -771,6 +826,14 @@ struct Panel {
         put(L"Transparency",std::to_wstring(transparency));put(L"Blur",std::to_wstring(blur));
         put(L"GridIcon",std::to_wstring(gridSize));put(L"ListIcon",std::to_wstring(listSize));
         put(L"Path",path);
+        // Clear these when a folder takes over the section of a removed note.
+        auto noteValue=[&](const wchar_t* key,const wstring& value) {
+            WritePrivateProfileStringW(section.c_str(),key,note?value.c_str():nullptr,board->ini.c_str());
+        };
+        WritePrivateProfileStringW(section.c_str(),L"Photo",photo?L"1":nullptr,board->ini.c_str());
+        WritePrivateProfileStringW(section.c_str(),L"Tilt",photo?std::to_wstring(photoTilt).c_str():nullptr,board->ini.c_str());
+        noteValue(L"Note",L"1");noteValue(L"Color",std::to_wstring(noteColor));
+        noteValue(L"Text",L"\""+escapeLines(noteText)+L"\"");
         // Quotes preserve spaces and are removed when Windows reads the value.
         put(L"Title",L"\""+customTitle+L"\"");
     }
@@ -783,13 +846,24 @@ struct Panel {
             GetPrivateProfileStringW(section.c_str(),L"Title",L"",name,256,board->ini.c_str());
             customTitle=name;
         }
-        if(path.empty() && section!=L"Panel") return;
-        if(path.empty()) path=known(FOLDERID_Desktop);
-        if(path.empty()) path=known(FOLDERID_Profile);
+        note=get(L"Note",0)!=0;
+        if(note) {
+            vector<wchar_t> value(NoteLimit*2+16);
+            GetPrivateProfileStringW(section.c_str(),L"Text",L"",value.data(),DWORD(value.size()),board->ini.c_str());
+            noteText=unescapeLines(value.data());
+            noteColor=std::clamp(get(L"Color",0),0,NoteColorCount-1);
+            path.clear();
+        }
+        photo=!note && get(L"Photo",0)!=0;
+        if(photo) photoTilt=std::clamp(get(L"Tilt",-20),-100,100);
+        if(folder() && path.empty() && section!=L"Panel") return;
+        if(folder() && path.empty()) path=known(FOLDERID_Desktop);
+        if(folder() && path.empty()) path=known(FOLDERID_Profile);
         compact=get(L"List",0)!=0;
         pinned=get(L"Pinned",0)!=0;
         int savedTheme=get(L"Theme",Mica);
         theme=savedTheme>=0 && savedTheme<ThemeCount?Theme(savedTheme):Mica;
+        if(note) theme=Classic;
         transparency=std::clamp(get(L"Transparency",ThemeDefault),ThemeDefault,100);
         blur=get(L"Blur",1)!=0;
         gridSize=std::clamp(get(L"GridIcon",2),0,LastSize);
@@ -965,9 +1039,16 @@ struct Panel {
         if(buffer && bitmap) {
             auto old=SelectObject(buffer,bitmap);
             auto pixels=static_cast<DWORD*>(bits);
-            paint(buffer,pixels);
-            GdiFlush();
-            surface.composite(pixels,live);
+            if(photo) {
+                // The button appears only while the pointer is over the photo.
+                int state=!tracking || titlePress?0:button==Menu?2:1;
+                drawPhotoCard(pixels,width,height,dpi,photoTilt,photoImage.get(),customTitle,
+                    tr(photoBusy?Text::Loading:Text::PhotoMissing),state);
+            } else {
+                paint(buffer,pixels);
+                GdiFlush();
+                surface.composite(pixels,live);
+            }
             BitBlt(dc,0,0,width,height,buffer,0,0,SRCCOPY);
             SelectObject(buffer,old);
         } else paint(dc);
@@ -981,6 +1062,14 @@ struct Panel {
     }
     void paintHeader(HDC dc) {
         const auto& c=colors();
+        if(note) {
+            fill(dc,{u(16),u(41),width-u(16),u(41)+1},c.line);
+            RECT r=action(Menu);
+            if(button==Menu) tile(dc,r,false);
+            label(dc,symbol,L"\xE712",r,c.dim,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            label(dc,bold,heading(),titleBox(),c.text);
+            return;
+        }
         fill(dc,{u(15),u(53),width-u(15),u(53)+1},c.line);
         fill(dc,{u(15),bottom()+u(3),width-u(15),bottom()+u(3)+1},c.line);
         for(int id:{Back,Views,Menu}) {
@@ -996,6 +1085,16 @@ struct Panel {
         const auto& c=colors();
         int saved=SaveDC(dc);
         IntersectClipRect(dc,0,top(),width,bottom());
+        if(note) {
+            RECT r=noteBox();
+            r.top-=scroll;r.bottom=r.top+std::max(noteHeight,u(24));
+            if(noteText.empty()) label(dc,noteFont,tr(Text::NoteHint),r,c.dim,
+                DT_WORDBREAK|(rightToLeft()?DT_RIGHT|DT_RTLREADING:DT_LEFT));
+            else label(dc,noteFont,noteText,r,c.text,NoteFormat);
+            RestoreDC(dc,saved);
+            if(limit()>0) roundBox(dc,thumb(),c.dim,u(4));
+            return;
+        }
         int first=scroll/row()*cols();
         for(int i=first;i<count();++i) {
             RECT r=box(i);if(r.top>=bottom())break;
@@ -1038,6 +1137,18 @@ struct Panel {
     void paintStatus(HDC dc) {
         const auto& c=colors();
         int cy=height-u(14);
+        if(!note) paintFolderStatus(dc,cy);
+        if(pinned) {
+            label(dc,symbol,L"\xE72E",{width-u(22),cy-u(12),width-u(2),cy+u(12)},c.accent);
+            return;
+        }
+        for(int i=0;i<3;i++) for(int j=0;j<3-i;j++) {
+            int x=width-u(6+4*i),y=height-u(6+4*j);
+            fill(dc,{x,y,x+u(2),y+u(2)},c.dim);
+        }
+    }
+    void paintFolderStatus(HDC dc,int cy) {
+        const auto& c=colors();
         roundBox(dc,{u(18),cy-u(3),u(24),cy+u(3)},busy?c.dim:model.watching&&!model.error?c.accent:RGB(252,179,97),u(6));
         wstring msg=busy?wstring(tr(Text::Loading)):
             model.error?wstring(tr(Text::AccessError))+L" · "+std::to_wstring(model.error):
@@ -1047,14 +1158,6 @@ struct Panel {
         label(dc,miniSize,msg,{u(31),cy-u(12),width-u(105),cy+u(12)},c.dim);
         label(dc,miniSize,tr(mode==Desktop?Text::StatusDesktop:mode==Top?Text::StatusTop:Text::StatusWindow),
             {width-u(103),cy-u(12),width-u(24),cy+u(12)},c.dim,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
-        if(pinned) {
-            label(dc,symbol,L"\xE72E",{width-u(22),cy-u(12),width-u(2),cy+u(12)},c.accent);
-            return;
-        }
-        for(int i=0;i<3;i++) for(int j=0;j<3-i;j++) {
-            int x=width-u(6+4*i),y=height-u(6+4*j);
-            fill(dc,{x,y,x+u(2),y+u(2)},c.dim);
-        }
     }
 
     void placeAfter(HWND preceding) {
@@ -1075,6 +1178,61 @@ struct Panel {
         wcscpy_s(nid.szTip,AppName);
         trayAdded=Shell_NotifyIconW(NIM_ADD,&nid)!=FALSE;
         if(si.hIcon) DestroyIcon(si.hIcon);
+    }
+    void loadPhoto() {
+        photoImage.reset();
+        photoBusy=!path.empty();
+        paintAgain();
+        const UINT serial=++photoSerial;
+        if(path.empty()) return;
+        // A slow drive must not hold up the other widgets.
+        std::thread([window=h,file=path,serial] {
+            HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            auto result=std::make_unique<std::shared_ptr<PhotoImage>>();
+            try {*result=decodePhoto(file);} catch(const std::bad_alloc&) {}
+            if(PostMessageW(window,PhotoReady,serial,reinterpret_cast<LPARAM>(result.get()))) result.release();
+            if(SUCCEEDED(hr)) CoUninitialize();
+        }).detach();
+    }
+    void showPhoto(std::shared_ptr<PhotoImage> image) {
+        photoImage=std::move(image);
+        photoBusy=false;
+        paintAgain();
+        if(!std::exchange(fitPhoto,false) || !photoImage) return;
+        SIZE size=photoWindowSize(*photoImage,dpi,photoTilt);
+        RECT r{};
+        GetWindowRect(h,&r);
+        MONITORINFO info{sizeof info};
+        if(!GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&info)) return;
+        int x=std::clamp(int(r.left),int(info.rcWork.left),std::max(int(info.rcWork.left),int(info.rcWork.right-size.cx)));
+        int y=std::clamp(int(r.top),int(info.rcWork.top),std::max(int(info.rcWork.top),int(info.rcWork.bottom-size.cy)));
+        SetWindowPos(h,nullptr,x,y,size.cx,size.cy,SWP_NOZORDER|SWP_NOACTIVATE);
+        save();
+    }
+    void pickPhoto(bool add) {
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+        if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) return;
+        COMDLG_FILTERSPEC filter{tr(Text::Photos),
+            L"*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.ico"};
+        dialog->SetFileTypes(1,&filter);
+        DWORD opts=0;dialog->GetOptions(&opts);
+        dialog->SetOptions(opts|FOS_FORCEFILESYSTEM|FOS_FILEMUSTEXIST|FOS_DONTADDTORECENT|(add?FOS_ALLOWMULTISELECT:0));
+        dialog->SetTitle(tr(add?Text::AddPhoto:Text::ChangePhoto));
+        Microsoft::WRL::ComPtr<IShellItemArray> items;
+        if(FAILED(dialog->Show(h)) || FAILED(dialog->GetResults(&items))) return;
+        DWORD n=0;items->GetCount(&n);
+        bool failed=false;
+        for(DWORD i=0;i<n;++i) {
+            Microsoft::WRL::ComPtr<IShellItem> item;
+            PWSTR str=nullptr;
+            if(FAILED(items->GetItemAt(i,&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&str))) continue;
+            if(add) failed|=!board->create(str,false,h,Kind::Photo);
+            else {path=str;fitPhoto=true;loadPhoto();}
+            CoTaskMemFree(str);
+        }
+        if(add) board->saveLayout();
+        else save();
+        if(failed) notify(h,Text::CreateFailed,AppName);
     }
     void pick(bool add) {
         IFileOpenDialog* dialog=nullptr;
@@ -1148,8 +1306,108 @@ struct Panel {
         paintAgain();
         if(accept) save();
     }
+    static constexpr UINT NoteFormat=DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_EXPANDTABS|DT_NOPREFIX;
+    void measureNote() {
+        if(!note || width<=0) return;
+        HDC dc=GetDC(h);
+        auto old=SelectObject(dc,noteFont);
+        RECT r{0,0,std::max(1,width-u(32)),0};
+        // A final line break has no height of its own in DrawText.
+        wstring value=noteText+L" ";
+        DrawTextW(dc,value.c_str(),int(value.size()),&r,NoteFormat|DT_CALCRECT);
+        SelectObject(dc,old);ReleaseDC(h,dc);
+        noteHeight=r.bottom;
+        scroll=std::clamp(scroll,0,limit());
+        paintAgain();
+    }
+    static LRESULT CALLBACK noteProc(HWND edit,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
+        HWND panel=reinterpret_cast<HWND>(data);
+        // Escape, a click elsewhere and closing all keep what was written.
+        if((msg==WM_KEYDOWN && wp==VK_ESCAPE) || msg==WM_CLOSE || msg==WM_KILLFOCUS)
+            PostMessageW(panel,TitleEdited,TRUE,reinterpret_cast<LPARAM>(edit));
+        if(msg==WM_CLOSE || (msg==WM_KEYDOWN && wp==VK_ESCAPE) || (msg==WM_CHAR && wp==VK_ESCAPE)) return 0;
+        if(msg==WM_CHAR && wp==1) {SendMessageW(edit,EM_SETSEL,0,-1);return 0;} // Ctrl+A
+        if(msg==WM_NCDESTROY) RemoveWindowSubclass(edit,noteProc,id);
+        return DefSubclassProc(edit,msg,wp,lp);
+    }
+    void editNote(const POINT* at=nullptr) {
+        if(!note || noteEdit) return;
+        RECT r=noteBox();
+        r.right=width-u(4);
+        POINT corner{r.left,r.top};
+        ClientToScreen(h,&corner);
+        // Like the title, edit in an opaque window over the paper.
+        noteEdit=CreateWindowExW(WS_EX_TOOLWINDOW,L"EDIT",nullptr,
+            WS_POPUP|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN|(limit()?WS_VSCROLL:0),
+            corner.x,corner.y,r.right-r.left,r.bottom-r.top,h,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!noteEdit) return;
+        SetWindowSubclass(noteEdit,noteProc,1,reinterpret_cast<DWORD_PTR>(h));
+        SendMessageW(noteEdit,WM_SETFONT,reinterpret_cast<WPARAM>(noteFont),FALSE);
+        SendMessageW(noteEdit,EM_SETLIMITTEXT,NoteLimit,0);
+        RECT text{0,0,width-u(32),r.bottom-r.top};
+        SendMessageW(noteEdit,EM_SETRECTNP,0,reinterpret_cast<LPARAM>(&text));
+        SetWindowTextW(noteEdit,noteText.c_str());
+        TEXTMETRICW metrics{};
+        HDC dc=GetDC(noteEdit);
+        auto old=SelectObject(dc,noteFont);
+        GetTextMetricsW(dc,&metrics);
+        SelectObject(dc,old);ReleaseDC(noteEdit,dc);
+        int caret=int(noteText.size());
+        if(at) {
+            SendMessageW(noteEdit,EM_LINESCROLL,0,scroll/std::max(1L,metrics.tmHeight));
+            int found=LOWORD(SendMessageW(noteEdit,EM_CHARFROMPOS,0,MAKELPARAM(at->x-r.left,at->y-r.top)));
+            if(found!=0xffff) caret=std::min(caret,found);
+        }
+        SendMessageW(noteEdit,EM_SETSEL,caret,caret);
+        SendMessageW(noteEdit,EM_SCROLLCARET,0,0);
+        if(board && board->hidden) return;
+        ShowWindow(noteEdit,SW_SHOW);
+        SetForegroundWindow(noteEdit);SetFocus(noteEdit);
+    }
+    void readNote() {
+        if(!noteEdit) return;
+        int size=GetWindowTextLengthW(noteEdit);
+        wstring value(size_t(size)+1,L'\0');
+        value.resize(size_t(GetWindowTextW(noteEdit,value.data(),size+1)));
+        noteText=std::move(value);
+        measureNote();
+    }
+    void finishNote() {
+        readNote();
+        KillTimer(h,NoteTimer);
+        DestroyWindow(std::exchange(noteEdit,nullptr));
+        save();
+    }
     void execute(int command,wstring target=L"",bool dir=false) {
         closeChild();
+        if(command>=NoteColorMenu && command<NoteColorMenu+NoteColorCount) {
+            noteColor=command-NoteColorMenu;
+            applySurface();
+            paintAgain();save();return;
+        }
+        if(photo) {
+            if(command>=SizeMenu) return;
+            switch(command) {
+            case Back:case Up:case Explorer:case List:case Grid:case Views:return;
+            case Choose:pickPhoto(false);return;
+            case Refresh:loadPhoto();return;
+            case Tilted:photoTilt=photoTilt?0:-20;paintAgain();save();return;
+            case Open:case Reveal:case Copy:
+                if(path.empty()) return;
+                target=path;dir=false;
+                break;
+            }
+        }
+        if(note) {
+            // Folder commands have no meaning here.
+            if(command>=SizeMenu && command<ThemeMenu+ThemeCount) return;
+            switch(command) {
+            case Back:case Up:case Choose:case Explorer:case Refresh:case Reveal:
+            case List:case Grid:case Views:return;
+            case Open:editNote();return;
+            case Copy:target=noteText;break;
+            }
+        }
         if(command>=ThemeMenu && command<ThemeMenu+ThemeCount) {
             theme=Theme(command-ThemeMenu);
             applySurface();
@@ -1186,7 +1444,14 @@ struct Panel {
         case Up: navigate(parent(path));break;
         case Choose: pick(false);break;
         case AddWidget: pick(true);break;
-        case RemoveWidget: board->remove(this);return;
+        case AddNote:
+            if(!board || !board->createNote(h)) notify(h,Text::CreateFailed,AppName);
+            return;
+        case AddPhoto: if(board) pickPhoto(true);return;
+        case RemoveWidget:
+            if(!noteText.empty() && !board->hidden && MessageBoxW(h,tr(Text::DeleteNote),AppName,
+                MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION|(rightToLeft()?MB_RTLREADING|MB_RIGHT:0))!=IDYES) return;
+            board->remove(this);return;
         case Rename: editTitle();return;
         case Settings: if(board && !board->ini.empty()) board->openSettings(h);return;
         case Pin: pinned=!pinned;paintAgain();break;
@@ -1248,10 +1513,25 @@ struct Panel {
             add(Open,Text::Open,L"Enter");add(Reveal,Text::Reveal);add(Copy,Text::CopyPath,L"Ctrl+C");sep();
         }
         add(AddWidget,Text::AddWidget,L"Ctrl+N");
-        add(Choose,Text::ChangeFolder,L"Ctrl+O");
-        add(Rename,Text::ChangeTitle,L"F2");
+        add(AddNote,Text::AddNote,L"Ctrl+Shift+N");
+        add(AddPhoto,Text::AddPhoto,L"Ctrl+Shift+P");
+        if(photo) {
+            sep();
+            if(photoImage) {add(Open,Text::Open,L"Enter");add(Reveal,Text::Reveal);add(Copy,Text::CopyPath,L"Ctrl+C");}
+            add(Choose,Text::ChangePhoto,L"Ctrl+O");
+        }
+        else if(note) add(Copy,Text::CopyNote,L"Ctrl+C");
+        else add(Choose,Text::ChangeFolder,L"Ctrl+O");
+        add(Rename,photo?Text::ChangeCaption:Text::ChangeTitle,L"F2");
         if(board && board->widgets.size()>1) add(RemoveWidget,Text::RemoveWidget);
         sep();
+        if(photo) add(Tilted,Text::Tilted,L"",photoTilt!=0);
+        else if(note) {
+            HMENU paper=CreatePopupMenu();
+            constexpr Text names[NoteColorCount]={Text::Yellow,Text::Pink,Text::Green,Text::Blue,Text::Purple};
+            for(int i=0;i<NoteColorCount;++i) item(paper,NoteColorMenu+i,tr(names[i]),i==noteColor);
+            submenu(paper,Text::NoteColor);
+        } else {
         add(Explorer,Text::Explore,L"Ctrl+E");
         add(Up,Text::ParentFolder,L"Alt+↑");add(Refresh,Text::Refresh,L"F5");sep();
         add(Grid,Text::IconGrid,L"",!compact);add(List,Text::CompactList,L"",compact);
@@ -1265,6 +1545,8 @@ struct Panel {
         for(int i=0;i<ThemeCount;++i)
             item(themes,ThemeMenu+i,themeName(Theme(i)),i==theme);
         submenu(themes,Text::ThemeMenu);
+        }
+        if(!photo) {
         const bool custom=transparency!=ThemeDefault;
         HMENU levels=CreatePopupMenu();
         item(levels,ThemeLook,tr(Text::ThemeDefault),!custom);
@@ -1282,6 +1564,7 @@ struct Panel {
         item(blurs,BlurOff,tr(Text::Off),custom && !blur);
         item(blurs,BlurOn,tr(Text::On),custom && blur);
         submenu(blurs,Text::Blur);
+        }
         sep();
         add(Pin,pinned?Text::Unpin:Text::Pin,L"",pinned);
         add(Desktop,Text::DesktopMode,L"",mode==Desktop);
@@ -1304,6 +1587,8 @@ struct Panel {
             int round=2;
             DwmSetWindowAttribute(h,33,&round,sizeof(round));
             applySurface();
+            if(note) {busy=false;return 0;}
+            if(photo) {busy=false;loadPhoto();return 0;}
             directory.start(h);icons.start(h);
             navigate(path,false);return 0;
         }
@@ -1311,6 +1596,7 @@ struct Panel {
             if(board) board->checkDesktop();
             return 0;
         case WM_TIMER:
+            if(wp==NoteTimer) {KillTimer(h,NoteTimer);save();return 0;}
             if(wp==DesktopFallbackTimer && board) board->checkDesktop();
             if(rootPanel()->activeMenu) return 0;
             if(wp==HoverTimer) openChild();
@@ -1322,9 +1608,22 @@ struct Panel {
                 execute(Open,std::move(item.name),item.dir);
             }
             return 0;
+        case PhotoReady: {
+            std::unique_ptr<std::shared_ptr<PhotoImage>> image(reinterpret_cast<std::shared_ptr<PhotoImage>*>(lp));
+            if(UINT(wp)==photoSerial) showPhoto(std::move(*image));
+            return 0;
+        }
         case AddRequest: execute(AddWidget);return 0;
         case TitleEdited:
             if(titleEdit && reinterpret_cast<HWND>(lp)==titleEdit) finishTitle(wp!=0);
+            else if(noteEdit && reinterpret_cast<HWND>(lp)==noteEdit) finishNote();
+            return 0;
+        case WM_COMMAND:
+            // Save shortly after typing pauses, so that nothing is lost.
+            if(HIWORD(wp)==EN_CHANGE && noteEdit && reinterpret_cast<HWND>(lp)==noteEdit) {
+                readNote();
+                SetTimer(h,NoteTimer,800,nullptr);
+            }
             return 0;
         case WM_CTLCOLOREDIT: {
             HDC dc=reinterpret_cast<HDC>(wp);
@@ -1345,10 +1644,10 @@ struct Panel {
             if(mode==Desktop && ((wp&0xfff0)==SC_MINIMIZE || (wp&0xfff0)==SC_MAXIMIZE))return 0;
             break;
         case WM_SIZE:
-            if(wp!=SIZE_MINIMIZED) {width=LOWORD(lp);height=HIWORD(lp);setScroll(scroll);}
+            if(wp!=SIZE_MINIMIZED) {width=LOWORD(lp);height=HIWORD(lp);measureNote();setScroll(scroll);}
             return 0;
         case WM_DPICHANGED: {
-            dpi=HIWORD(wp);fonts();
+            dpi=HIWORD(wp);fonts();measureNote();
             RECT r=*(RECT*)lp;
             SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
             paintAgain();return 0;
@@ -1356,13 +1655,20 @@ struct Panel {
         case WM_GETMINMAXINFO: {
             if(owner) break;
             auto info=(MINMAXINFO*)lp;
-            info->ptMinTrackSize={u(MinWidth),u(MinHeight)};return 0;
+            info->ptMinTrackSize={u(minWidth()),u(minHeight())};return 0;
         }
         case WM_NCCALCSIZE:return 0;
         case WM_NCACTIVATE:return TRUE;
         case WM_NCHITTEST: {
             if(pinned || owner) return HTCLIENT;
             ScreenToClient(h,&p);
+            if(photo) {
+                // The paper's edge is inside the window, so widen the handles.
+                const RECT paper=photoLayout().paper;
+                bool west=p.x<paper.left+u(4),east=p.x>=paper.right-u(4),south=p.y>=paper.bottom-u(4);
+                if(south) return west?HTBOTTOMLEFT:east?HTBOTTOMRIGHT:HTBOTTOM;
+                return west?HTLEFT:east?HTRIGHT:HTCLIENT;
+            }
             bool l=p.x<u(5),r=p.x>=width-u(5),t=p.y<u(5),b=p.y>=height-u(5);
             if(p.x>=width-u(16)&&p.y>=height-u(16))return HTBOTTOMRIGHT;
             if(t)return l?HTTOPLEFT:r?HTTOPRIGHT:HTTOP;
@@ -1406,7 +1712,7 @@ struct Panel {
                 chooseChild(p);return 0;
             }
             if(!owner) SetFocus(h);
-            if(onTitle(p)) {
+            if(onTitle(p) || (photo && control(p)<0)) {
                 // Decide on release or after a small movement: rename or drag.
                 titlePress=true;pressPoint=p;SetCapture(h);
                 return 0;
@@ -1418,20 +1724,27 @@ struct Panel {
                 RECT r=thumb();
                 if(p.y>=r.top && p.y<r.bottom) {dragScroll=true;grab=p.y-r.top;SetCapture(h);}
                 else setScroll(scroll+(p.y<r.top?-view():view()));
-            } else {sel=hit(p);paintAgain();}
+            } else if(onNote(p)) editNote(&p);
+            else {sel=hit(p);paintAgain();}
             return 0;
         }
         case WM_LBUTTONDBLCLK:
+            if(photo && photoImage && !onTitle(p) && control(p)<0) {execute(Open);return 0;}
             if(!owner && hit(p)>=0 && sel==hit(p))execute(Open);
             return 0;
         case WM_SETCURSOR: {
             POINT cursor{};
             GetCursorPos(&cursor);ScreenToClient(h,&cursor);
-            if(LOWORD(lp)==HTCLIENT && onTitle(cursor)) {SetCursor(LoadCursorW(nullptr,IDC_IBEAM));return TRUE;}
+            if(LOWORD(lp)==HTCLIENT && (onTitle(cursor) || onNote(cursor))) {SetCursor(LoadCursorW(nullptr,IDC_IBEAM));return TRUE;}
             break;
         }
         case WM_LBUTTONUP:
-            if(titlePress) {titlePress=false;ReleaseCapture();editTitle();return 0;}
+            if(titlePress) {
+                titlePress=false;ReleaseCapture();
+                if(onTitle(pressPoint)) editTitle();
+                else if(photo && !photoImage && !photoBusy) execute(Choose);
+                return 0;
+            }
             if(dragScroll){dragScroll=false;ReleaseCapture();}return 0;
         case WM_CAPTURECHANGED:dragScroll=titlePress=false;return 0;
         case WM_MOUSEMOVE: {
@@ -1451,6 +1764,7 @@ struct Panel {
             }
             if(!tracking) {
                 TRACKMOUSEEVENT ev{sizeof ev,TME_LEAVE,h,0};TrackMouseEvent(&ev);tracking=true;
+                if(photo) paintAgain();
             }
             int item=hit(p),btn=control(p);
             if(item!=hover) {
@@ -1485,7 +1799,8 @@ struct Panel {
             if(wp==VK_LEFT){execute(Back);return 0;}break;
         case WM_KEYDOWN: {
             if(GetKeyState(VK_CONTROL)&0x8000) {
-                if(wp=='N')execute(AddWidget);
+                if(wp=='N')execute(GetKeyState(VK_SHIFT)&0x8000?AddNote:AddWidget);
+                if(wp=='P' && (GetKeyState(VK_SHIFT)&0x8000))execute(AddPhoto);
                 if(wp==VK_OEM_COMMA)execute(Settings);
                 if(wp=='O')execute(Choose);
                 if(wp=='E')execute(Explorer);
@@ -1523,7 +1838,8 @@ struct Panel {
             else DestroyWindow(h);
             return 0;
         case WM_DESTROY:
-            titleEdit=nullptr;
+            titleEdit=noteEdit=nullptr;
+            KillTimer(h,NoteTimer);
             closeChild();
             KillTimer(h,DesktopFallbackTimer);
             if(trayAdded)Shell_NotifyIconW(NIM_DELETE,&nid);
@@ -1547,19 +1863,31 @@ wstring sectionName(size_t index) {
     return index==0?L"Panel":L"Panel"+std::to_wstring(index+1);
 }
 
-bool Board::create(const wstring& folder,bool restore,HWND source) {
+bool Board::createNote(HWND source) {
+    if(!create(L"",false,source,Kind::Note)) return false;
+    saveLayout();
+    widgets.back()->editNote();
+    return true;
+}
+
+bool Board::create(const wstring& folder,bool restore,HWND source,Kind kind) {
     auto widget=std::make_unique<Panel>();
     Panel& p=*widget;
     p.board=this;
     p.temporary=temporary;
     p.section=sectionName(widgets.size());
     p.path=folder;
+    p.note=kind==Kind::Note;
+    p.photo=p.fitPhoto=kind==Kind::Photo;
+    if(p.note) p.theme=Classic;
+    // Neighbouring photos lean in different directions.
+    if(p.photo) p.photoTilt=widgets.size()%2?18:-22;
     if(restore) p.load();
     else if(source) {
         for(const auto& existing:widgets)
             if(existing->h==source) p.inheritLook(*existing);
     }
-    if(p.path.empty()) return false;
+    if(p.path.empty() && p.folder()) return false;
     p.dpi=GetDpiForSystem();
     RECT work{};
     auto monitor=MonitorFromWindow(source,MONITOR_DEFAULTTOPRIMARY);
@@ -1567,11 +1895,11 @@ bool Board::create(const wstring& folder,bool restore,HWND source) {
     if(GetMonitorInfoW(monitor,&info)) work=info.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
     int gap=p.u(WidgetGap);
-    int w=p.u(464),ht=p.u(373);
+    int w=p.u(p.photo?PhotoSize:p.note?NoteSize:464),ht=p.u(p.photo?PhotoSize:p.note?NoteSize:373);
     int x=work.right-w-gap,y=work.top+gap;
     if(restore) {
-        w=std::max(p.u(MinWidth),p.get(L"W",w));
-        ht=std::max(p.u(MinHeight),p.get(L"H",ht));
+        w=std::max(p.u(p.minWidth()),p.get(L"W",w));
+        ht=std::max(p.u(p.minHeight()),p.get(L"H",ht));
         x=p.get(L"X",work.right-w-gap);y=p.get(L"Y",work.top+gap);
         RECT area{x,y,x+w,y+ht};
         if(GetMonitorInfoW(MonitorFromRect(&area,MONITOR_DEFAULTTONEAREST),&info)) work=info.rcWork;

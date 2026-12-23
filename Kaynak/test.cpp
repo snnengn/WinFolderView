@@ -36,6 +36,7 @@ void render(Panel& p,const wchar_t *file) {
     SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
 }
 int wmain(int argc,wchar_t** argv) {
+    setvbuf(stdout,nullptr,_IONBF,0); // keep messages when an assertion stops the program
     if(argc!=2) {puts("Usage: test.exe <new test directory>"); return 1;}
     const wstring folder=argv[1];
     if(!CreateDirectoryW(folder.c_str(),nullptr)) {puts("Test requires a NEW directory.");return 2;}
@@ -441,6 +442,142 @@ int wmain(int argc,wchar_t** argv) {
         assert(GetPrivateProfileIntW(L"Board",L"Count",0,board.ini.c_str())==1);
         DestroyWindow(board.widgets.front()->h);board.widgets.clear();
         assert(board.create(L"",true) && board.widgets.front()->path==second);
+        {
+            assert(board.createNote(board.widgets.front()->h) && board.widgets.size()==2);
+            auto* paper=board.widgets.back().get();
+            assert(paper->note && paper->noteEdit && !paper->busy && paper->heading()==tr(Text::Note));
+            RECT size{};
+            GetWindowRect(paper->h,&size);
+            assert(size.right-size.left==paper->u(NoteSize) && paper->control({paper->u(20),paper->u(60)})==-1);
+            // Typed text is stored while the editor is still open.
+            for(wchar_t c:wstring(L"\"Süt\" \\n al\r\r  = ; [x] ğüş")) SendMessageW(paper->noteEdit,WM_CHAR,c,0);
+            const wstring text=L"\"Süt\" \\n al\r\n\r\n  = ; [x] ğüş";
+            assert(paper->noteText==text);
+            SendMessageW(paper->noteEdit,WM_KEYDOWN,VK_ESCAPE,0);
+            waitFor(*paper,-1,30);
+            assert(!paper->noteEdit && paper->noteText==text);
+            paper->execute(NoteColorMenu+3);
+            for(int command:{int(Back),int(Up),int(Refresh),int(Views),int(Explorer),SizeMenu+4,ThemeMenu+Mica}) paper->execute(command);
+            assert(paper->path.empty() && !paper->busy && !paper->compact && paper->theme==Classic);
+            for(int look:{int(ThemeLook),TransparencyMenu+6}) {paper->execute(look);render(*paper,nullptr);}
+            assert(board.createNote(paper->h) && board.widgets.back()->noteColor==3);
+            auto* full=board.widgets.back().get();
+            wstring lines;
+            while(lines.size()+2<size_t(NoteLimit)) lines+=L"\\\r\n";
+            SetWindowTextW(full->noteEdit,lines.c_str());
+            full->finishNote();
+            assert(full->limit()>0);
+            full->setScroll(full->limit());
+            render(*full,nullptr);
+            // Click into the scrolled text.
+            SendMessageW(full->h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(full->u(30),full->u(80)));
+            assert(full->noteEdit);
+            full->finishNote();
+            assert(full->noteText==lines);
+            board.saveLayout();
+            for(auto& widget:board.widgets) DestroyWindow(widget->h);
+            board.widgets.clear();
+            for(int i=0;i<3;++i) assert(board.create(L"",true));
+            assert(!board.widgets[0]->note && board.widgets[1]->noteText==text && board.widgets[2]->noteText==lines);
+            assert(board.widgets[1]->noteColor==3 && board.widgets[1]->transparency==60 && board.widgets[1]->note);
+            // A folder that moves into a note's section must not become a note.
+            assert(board.create(second));
+            board.saveLayout();
+            board.widgets[1]->execute(RemoveWidget);
+            board.widgets[1]->execute(RemoveWidget);
+            board.retired.clear();
+            assert(board.widgets.size()==2 && !board.widgets[1]->note);
+            assert(GetPrivateProfileIntW(L"Panel2",L"Note",0,board.ini.c_str())==0);
+            wchar_t remains[8]{};
+            assert(!GetPrivateProfileStringW(L"Panel2",L"Text",L"",remains,8,board.ini.c_str()));
+            board.widgets[1]->execute(RemoveWidget);
+            board.retired.clear();
+            puts("PASS: sticky notes: typing, colors, scrolling, long text, persistence, removal");
+        }
+        {
+            // One coloured quarter per corner, stored with every camera rotation.
+            vector<DWORD> warm(8);
+            drawPhotoCard(warm.data(),4,2,96,0,nullptr,L"",L"",0); // starts GDI+
+            const auto file=join(folder,L"Foto ğ.jpg");
+            const char* corners[]={"","RG","GR","WB","BW","RB","BR","WG","GW"};
+            CLSID jpeg{0x557cf401,0x1a04,0x11d3,{0x9a,0x73,0x00,0x00,0xf8,0x1e,0xf3,0x2e}};
+            for(USHORT orientation=1;orientation<=8;++orientation) {
+                Gdiplus::Bitmap source(600,400,PixelFormat24bppRGB);
+                {
+                    Gdiplus::Graphics g(&source);
+                    const Gdiplus::Color colors[]={{255,0,0},{0,255,0},{0,0,255},{255,255,255}};
+                    for(int i=0;i<4;++i) {
+                        Gdiplus::SolidBrush brush(colors[i]);
+                        g.FillRectangle(&brush,i%2*300,i/2*200,300,200);
+                    }
+                }
+                Gdiplus::PropertyItem item{0x0112,2,PropertyTagTypeShort,&orientation};
+                assert(source.SetPropertyItem(&item)==Gdiplus::Ok);
+                assert(source.Save(file.c_str(),&jpeg)==Gdiplus::Ok);
+                auto image=decodePhoto(file);
+                assert(image && image->width==(orientation>4?400:600) && image->height==(orientation>4?600:400));
+                auto name=[&](int x,int y) {
+                    DWORD c=image->pixels[size_t(y)*image->width+x];
+                    bool r=((c>>16)&255)>128,g=((c>>8)&255)>128,b=(c&255)>128;
+                    return r&&g&&b?'W':r?'R':g?'G':'B';
+                };
+                if(name(50,50)!=corners[orientation][0] || name(image->width-50,50)!=corners[orientation][1])
+                    printf("orientation %d: %c%c, expected %s\n",orientation,name(50,50),name(image->width-50,50),corners[orientation]);
+                assert(name(50,50)==corners[orientation][0] && name(image->width-50,50)==corners[orientation][1]);
+            }
+            assert(!decodePhoto(join(folder,L"yok.jpg")));
+            auto wait=[&](Panel& panel) {
+                for(int i=0;i<150 && panel.photoBusy;++i) waitFor(panel,-1,20);
+                assert(!panel.photoBusy);
+            };
+            HWND source=board.widgets.front()->h;
+            assert(board.create(file,false,source,Kind::Photo) && board.create(L"",false,source,Kind::Photo));
+            Panel& card=*board.widgets[1];
+            Panel& blank=*board.widgets[2];
+            assert(card.photo && card.photoTilt!=blank.photoTilt);
+            wait(card);wait(blank);
+            // Orientation 8 made this photo portrait; the window follows its shape.
+            assert(card.photoImage && !blank.photoImage && card.height>card.width);
+            RECT shown=card.photoLayout().image;
+            double ratio=double(shown.right-shown.left)/(shown.bottom-shown.top);
+            assert(std::abs(ratio-2.0/3)<0.02);
+            vector<DWORD> pixels(size_t(card.width)*card.height);
+            drawPhotoCard(pixels.data(),card.width,card.height,card.dpi,card.photoTilt,card.photoImage.get(),L"Yaz",L"",0);
+            assert(!pixels.front() && !pixels.back());
+            assert((pixels[size_t(card.height/2)*card.width+card.width/2]>>24)==255);
+            render(card,nullptr);render(blank,nullptr);
+            RECT caption=card.titleBox(),placed{};
+            LPARAM at=MAKELPARAM((caption.left+caption.right)/2,(caption.top+caption.bottom)/2);
+            SendMessageW(card.h,WM_LBUTTONDOWN,MK_LBUTTON,at);SendMessageW(card.h,WM_LBUTTONUP,0,at);
+            assert(card.titleEdit);
+            SetWindowTextW(card.titleEdit,L"Yaz tatili");
+            SendMessageW(card.titleEdit,WM_KEYDOWN,VK_RETURN,0);
+            waitFor(card,-1,30);
+            assert(card.customTitle==L"Yaz tatili");
+            GetWindowRect(card.h,&placed);
+            assert(SendMessageW(card.h,WM_NCHITTEST,0,MAKELPARAM(placed.left+card.width/2,placed.top+card.height/2))==HTCLIENT);
+            assert(SendMessageW(card.h,WM_NCHITTEST,0,MAKELPARAM(placed.right-2,placed.bottom-2))==HTBOTTOMRIGHT);
+            for(int command:{int(Back),int(Up),int(Views),int(Explorer),SizeMenu+4,ThemeMenu+Classic,TransparencyMenu+5}) card.execute(command);
+            assert(card.path==file && !card.compact && card.transparency==ThemeDefault);
+            card.execute(Tilted);
+            assert(!card.photoTilt);
+            board.saveLayout();
+            for(auto& widget:board.widgets) DestroyWindow(widget->h);
+            board.widgets.clear();
+            for(int i=0;i<3;++i) assert(board.create(L"",true));
+            Panel& again=*board.widgets[1];
+            wait(again);
+            RECT restoredAt{};
+            GetWindowRect(again.h,&restoredAt);
+            assert(again.photo && again.photoImage && !again.photoTilt && again.customTitle==L"Yaz tatili");
+            assert(EqualRect(&placed,&restoredAt) && board.widgets[2]->photo && board.widgets[2]->path.empty());
+            // The file is not kept open, and removing the widget leaves it alone.
+            board.widgets[2]->execute(RemoveWidget);
+            again.execute(RemoveWidget);
+            board.retired.clear();
+            assert(board.widgets.size()==1 && DeleteFileW(file.c_str()));
+            puts("PASS: photos: camera rotation, shape, caption, tilt, persistence, removal");
+        }
         DestroyWindow(board.widgets.front()->h);board.widgets.clear();
         assert(RemoveDirectoryW(child.c_str()));
         assert(DeleteFileW(board.ini.c_str()));

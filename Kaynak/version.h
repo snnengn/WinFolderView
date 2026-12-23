@@ -1,3 +1,3 @@
 #pragma once
 // The pre-commit hook in .githooks raises the last number on every commit.
-constexpr wchar_t AppVersion[]=L"1.2.1";
+constexpr wchar_t AppVersion[]=L"1.2.2";

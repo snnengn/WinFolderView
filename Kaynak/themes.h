@@ -27,6 +27,20 @@ constexpr Palette palettes[ThemeCount]={
         RGB(242,221,255),RGB(82,73,130),RGB(95,73,154),RGB(162,149,205),20}
 };
 
+// Paper colours of sticky notes. They are drawn like the Classic theme.
+constexpr int NoteColorCount=5;
+constexpr Palette notePalettes[NoteColorCount]={
+    {L"Yellow",RGB(255,235,130),RGB(226,200,84),RGB(58,48,12),RGB(112,94,34),RGB(132,96,0),RGB(246,220,100),RGB(238,208,80),RGB(226,200,84),8},
+    {L"Pink",RGB(255,200,216),RGB(232,160,182),RGB(70,24,40),RGB(124,66,86),RGB(166,34,84),RGB(248,182,202),RGB(242,166,190),RGB(232,160,182),8},
+    {L"Green",RGB(204,238,184),RGB(164,208,140),RGB(26,54,20),RGB(68,102,58),RGB(38,112,30),RGB(186,226,164),RGB(172,216,148),RGB(164,208,140),8},
+    {L"Blue",RGB(190,226,252),RGB(146,192,226),RGB(14,44,72),RGB(54,90,120),RGB(8,92,154),RGB(170,212,242),RGB(154,200,234),RGB(146,192,226),8},
+    {L"Purple",RGB(224,208,250),RGB(186,164,224),RGB(48,28,80),RGB(92,70,128),RGB(104,54,170),RGB(210,190,242),RGB(198,176,234),RGB(186,164,224),8}
+};
+
+// Used while editing the caption on a photo's white border.
+constexpr Palette photoPalette{L"Photo",RGB(250,249,245),RGB(210,208,200),RGB(52,50,58),RGB(100,98,104),
+    RGB(100,180,240),RGB(236,234,228),RGB(224,222,214),RGB(210,208,200),0};
+
 // Typical background alpha of each theme, before its highlights are added.
 constexpr int themeAlpha[ThemeCount]={255,72,104,125,176};
 constexpr int ThemeDefault=-1;
@@ -55,6 +69,7 @@ inline bool setLiveBlur(HWND h,bool enabled) {
 // background in print previews and on systems without backdrop support.
 class ThemeSurface {
     Theme theme=Mica;
+    const Palette* palette=&palettes[Mica];
     bool backdrop=false;
     int width=0,height=0,dpi=0;
     int transparency=ThemeDefault;
@@ -75,7 +90,7 @@ class ThemeSurface {
     void build(int w,int ht,int scale) {
         width=w;height=ht;dpi=scale;
         tint.resize(size_t(w)*ht);
-        const auto base=palettes[theme].base;
+        const auto base=palette->base;
         const double unit=96.0/dpi;
         DWORD seed=39217;
         for(int y=0;y<ht;++y) {
@@ -134,13 +149,13 @@ class ThemeSurface {
         }
     }
 public:
-    void apply(HWND h,Theme value,int transparencyValue,bool blur) {
-        theme=value;transparency=transparencyValue;
+    void apply(HWND h,Theme value,int transparencyValue,bool blur,const Palette& look) {
+        theme=value;palette=&look;transparency=transparencyValue;
         const bool custom=transparency!=ThemeDefault;
         tint.clear();
         BOOL dark=theme!=LiquidGlass;
         DwmSetWindowAttribute(h,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof dark);
-        COLORREF border=palettes[theme].border;
+        COLORREF border=palette->border;
         DwmSetWindowAttribute(h,DWMWA_BORDER_COLOR,&border,sizeof border);
         auto type=custom || theme==Classic?DWMSBT_NONE:theme==Mica?DWMSBT_MAINWINDOW:DWMSBT_TRANSIENTWINDOW;
         HRESULT result=DwmSetWindowAttribute(h,DWMWA_SYSTEMBACKDROP_TYPE,&type,sizeof type);
@@ -229,7 +244,7 @@ public:
         if(!IntersectRect(&clip,&clip,&r)) return true;
         GdiFlush();
         auto pixels=static_cast<DWORD*>(dib.dsBm.bmBits);
-        const auto& c=palettes[theme];
+        const auto& c=*palette;
         COLORREF base=active?c.selection:c.hover;
         double scale=dpi/96.0;
         double radius=std::min((r.bottom-r.top)*0.5,c.radius*scale*0.5);
@@ -273,7 +288,7 @@ public:
             DWORD blue=(pixel&255)*a/255;
             pixels[i]=(a<<24)|(red<<16)|(green<<8)|blue;
         }
-        const DWORD halo=theme==LiquidGlass?0xffffff:0x08080c;
+        const DWORD halo=GetGValue(palette->text)<128?0xffffff:0x08080c;
         auto over=[](DWORD& pixel,DWORD front,DWORD amount) {
             DWORD result=0;
             for(int shift=0;shift<32;shift+=8) {

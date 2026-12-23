@@ -25,6 +25,19 @@ gösterir. Masaüstü modunda widget’lar diğer uygulamaların arkasında kal�
 • Birden çok widget varken “Bu widget’ı kaldır” seçeneği yalnızca ilgili
   widget’ı kapatır. Klasör ve içindeki dosyalar diskte kalır.
 
+• Üç nokta menüsünden “Post-it ekle”yi seçin veya Ctrl+Shift+N’ye basın.
+  Yazmak için kâğıda tıklayın. Yazılar siz yazarken kaydedilir, Esc veya dışarı
+  tıklamak düzenlemeyi bitirir. Bir not en çok 10.000 karakter tutar.
+  Rengi, şeffaflığı ve başlığı ayrıca değiştirebilirsiniz. Not kaldırılırsa
+  yazısı kalıcı olarak silinir, dolu notlarda önce onay istenir.
+
+• Üç nokta menüsünden “Fotoğraf ekle”yi seçin veya Ctrl+Shift+P’ye basın.
+  Birkaç fotoğrafı birlikte seçebilirsiniz. Alttaki beyaz boşluğa tıklayıp
+  yazı ekleyin, fotoğrafı çift tıklayarak açın, basılı tutup sürükleyerek
+  taşıyın. Üç nokta düğmesi fare üzerindeyken görünür; sağ tık da aynı menüyü
+  açar. Menüden “Eğik dursun” ile kartı düzeltebilirsiniz.
+  Fotoğraf kopyalanmaz, dosyayı taşırsanız yeniden seçmeniz gerekir.
+
 • Klasörün içine girmek veya dosyayı açmak için çift tıklayın.
 • Alt klasörleri ve dosyaları görmek için fareyi bir klasörün üzerinde kısa
   süre tutun. Listede başka bir klasörün üzerinde bekleyerek ilerleyin.
@@ -54,6 +67,8 @@ gösterir. Masaüstü modunda widget’lar diğer uygulamaların arkasında kal�
 KISAYOLLAR
 
 Ctrl+N      Yeni klasör widget’ları ekle
+Ctrl+Shift+N  Post-it ekle
+Ctrl+Shift+P  Fotoğraf ekle
 Ctrl+O      Bu widget’ın klasörünü değiştir
 F2          Widget başlığını değiştir
 Ctrl+,      Ayarlar
