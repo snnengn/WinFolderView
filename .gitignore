@@ -1,0 +1,4 @@
+# Derleme çıktıları
+Kaynak/bin/
+*.exe
+*.obj
