@@ -56,6 +56,7 @@ Beyaz kenarlı, bantla tutturulmuş, hafif eğik kartlar ve el yazısı tarzınd
 - Klasör ve notlarda ayarlanabilir şeffaflık ve arka plan bulanıklığı
 - Her widget'a kendi başlığınız
 - Taşırken hizalama; konum, boyut ve düzenleme için ayrı kilitler
+- Her monitörde ayrı düzen veya ana monitörün düzenini diğerlerine yansıtma
 - Masaüstünde duran, normal pencere gibi davranan veya hep üstte kalan widget'lar
 
 ### Diller
@@ -94,6 +95,7 @@ Almanca, Arapça, Bengalce, Çince (basitleştirilmiş), Endonezce, Farsça, Fel
 - **Fotoğraflar kopyalanmaz.** Dosyayı taşırsanız yeniden seçin.
 - **Klasör boyutları gecikebilir.** Klasörün derinindeki değişiklikler hemen görünmeyebilir. Ağ klasörlerinin boyutu hesaplanmaz.
 - **Gizli dosyalar ve sistem dosyaları** gösterilmez.
+- **Birden çok monitör.** Widget'ları istediğiniz monitöre sürükleyin. Monitörü çıkarırsanız widget'ları ana monitöre gelir, yeniden takınca yerlerine döner. Aynı widget'ları her monitörde görmek için Ayarlar'dan yansıtmayı açın. Kopyada yaptığınız değişiklik asıl widget'a da uygulanır; diğer monitörlerin kendi widget'ları yansıtma kapanana kadar gizlenir.
 - **Üzerinde bekleyince açılan listeler** dosya ve klasör açar, çoklu seçimi desteklemez.
 - **Verileriniz bilgisayarınızda kalır.** Ayarlar ve notlar `%LOCALAPPDATA%\WinFolderView\panel.ini` dosyasında saklanır.
 

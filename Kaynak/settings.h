@@ -64,7 +64,7 @@ wstring savedLanguage(const wstring& ini) {
 }
 
 struct SettingsWindow {
-    enum Control {StartupBox=1001,IconsBox,HoverBox,SnapBox,ListSizeBox,GridSizeBox,LanguageBox,OpenFolder};
+    enum Control {StartupBox=1001,IconsBox,HoverBox,SnapBox,ListSizeBox,GridSizeBox,MirrorBox,LanguageBox,OpenFolder};
     static constexpr UINT Reopen=WM_APP+1;
     Board* board;
     HWND h{};
@@ -91,7 +91,7 @@ struct SettingsWindow {
             if(!CreateWindowExW(WS_EX_APPWINDOW|(rightToLeft()?WS_EX_LAYOUTRTL:0),SettingsClass,tr(Text::SettingsTitle),
                 WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,info.rcWork.left,info.rcWork.top,100,100,
                 nullptr,nullptr,GetModuleHandleW(nullptr),this)) return;
-            RECT r{0,0,u(440),u(496)};
+            RECT r{0,0,u(440),u(528)};
             AdjustWindowRectExForDpi(&r,DWORD(GetWindowLongPtrW(h,GWL_STYLE)),FALSE,WS_EX_APPWINDOW,dpi);
             int w=r.right-r.left,ht=r.bottom-r.top;
             SetWindowPos(h,nullptr,(info.rcWork.left+info.rcWork.right-w)/2,(info.rcWork.top+info.rcWork.bottom-ht)/2,
@@ -110,6 +110,7 @@ struct SettingsWindow {
         CheckDlgButton(h,SnapBox,board->snapping);
         CheckDlgButton(h,ListSizeBox,board->allShowSizes(true));
         CheckDlgButton(h,GridSizeBox,board->allShowSizes(false));
+        CheckDlgButton(h,MirrorBox,board->mirror);
         int choice=0;
         for(int i=0;i<LanguageCount;++i) if(board->language==languages[i].code) choice=i+1;
         SendDlgItemMessageW(h,LanguageBox,CB_SETCURSEL,choice,0);
@@ -140,21 +141,22 @@ struct SettingsWindow {
         check(SnapBox,tr(Text::SnapOption),150);
         check(ListSizeBox,tr(Text::ListSizeOption),182);
         check(GridSizeBox,tr(Text::GridSizeOption),214);
+        check(MirrorBox,tr(Text::MirrorOption),246);
         // Keep the English word too, so a wrong choice is easy to undo.
         wstring caption=tr(Text::Language);
         if(caption!=L"Language") caption+=L" / Language";
-        add(L"STATIC",caption.c_str(),SS_NOPREFIX|SS_CENTERIMAGE,24,252,170,28,-1,normal);
-        add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP|WS_VSCROLL,200,252,216,360,LanguageBox,normal);
+        add(L"STATIC",caption.c_str(),SS_NOPREFIX|SS_CENTERIMAGE,24,284,170,28,-1,normal);
+        add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP|WS_VSCROLL,200,284,216,360,LanguageBox,normal);
         SendDlgItemMessageW(h,LanguageBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(tr(Text::SystemLanguage)));
         for(const auto& language:languages)
             SendDlgItemMessageW(h,LanguageBox,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(language.name));
-        add(L"STATIC",L"",SS_ETCHEDHORZ,24,298,392,2,-1,normal);
-        text(tr(Text::About),314,28,heading);
-        text(AppName,350,22,normal);
-        text(tr(Text::Version,AppVersion).c_str(),374,22,normal);
-        text(tr(Text::Description),398,22,normal);
-        add(L"BUTTON",tr(Text::OpenSettingsFolder),BS_PUSHBUTTON|WS_TABSTOP,24,444,240,32,OpenFolder,normal);
-        add(L"BUTTON",tr(Text::Close),BS_DEFPUSHBUTTON|WS_TABSTOP,316,444,100,32,IDCANCEL,normal);
+        add(L"STATIC",L"",SS_ETCHEDHORZ,24,330,392,2,-1,normal);
+        text(tr(Text::About),346,28,heading);
+        text(AppName,382,22,normal);
+        text(tr(Text::Version,AppVersion).c_str(),406,22,normal);
+        text(tr(Text::Description),430,22,normal);
+        add(L"BUTTON",tr(Text::OpenSettingsFolder),BS_PUSHBUTTON|WS_TABSTOP,24,476,240,32,OpenFolder,normal);
+        add(L"BUTTON",tr(Text::Close),BS_DEFPUSHBUTTON|WS_TABSTOP,316,476,100,32,IDCANCEL,normal);
     }
     void command(int id) {
         bool on=IsDlgButtonChecked(h,id)==BST_CHECKED;
@@ -170,6 +172,7 @@ struct SettingsWindow {
         case HoverBox:board->hoverLists=on;break;
         case SnapBox:board->snapping=on;break;
         case ListSizeBox:case GridSizeBox:board->showSizes(id==ListSizeBox,on);break;
+        case MirrorBox:board->setMirror(on);break;
         case OpenFolder:
             ShellExecuteW(h,L"open",parent(board->ini).c_str(),nullptr,nullptr,SW_SHOWNORMAL);
             return;
@@ -245,6 +248,7 @@ void Board::loadGeneral() {
     hideIcons=get(L"HideIcons");hoverLists=get(L"HoverLists");snapping=get(L"Snap");
     listSizes=get(L"ListSizes");
     gridSizes=GetPrivateProfileIntW(L"General",L"GridSizes",0,ini.c_str())!=0;
+    mirror=GetPrivateProfileIntW(L"General",L"Mirror",0,ini.c_str())!=0;
     language=savedLanguage(ini);
     selectLanguage(language);
 }
@@ -254,7 +258,7 @@ void Board::saveGeneral() {
         WritePrivateProfileStringW(L"General",key,value?L"1":L"0",ini.c_str());
     };
     put(L"HideIcons",hideIcons);put(L"HoverLists",hoverLists);put(L"Snap",snapping);
-    put(L"ListSizes",listSizes);put(L"GridSizes",gridSizes);
+    put(L"ListSizes",listSizes);put(L"GridSizes",gridSizes);put(L"Mirror",mirror);
     WritePrivateProfileStringW(L"General",L"Language",language.c_str(),ini.c_str());
 }
 // The settings window covers every widget. Each one's menu can still differ.
@@ -274,5 +278,5 @@ void Board::setLanguage(const wstring& code) {
     language=code;
     selectLanguage(code);
     saveGeneral();
-    for(auto& widget:widgets) widget->paintAgain();
+    for(Panel* widget:all()) widget->paintAgain();
 }

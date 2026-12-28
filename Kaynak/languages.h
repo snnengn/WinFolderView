@@ -135,6 +135,7 @@ enum class Text {
     ListSizeOption,
     GridSizeOption,
     GoHome,
+    MirrorOption,
     Count
 };
 
@@ -2438,6 +2439,29 @@ constexpr const wchar_t* translations[int(Text::Count)][LanguageCount]={
         L"Terug naar de map van de widget",
         L"بازگشت به پوشهٔ ابزارک",
         L"Повернутися до папки віджета"
+    },
+    { // MirrorOption
+        L"Ana monitörün düzenini diğer monitörlere yansıt",
+        L"Mirror the main monitor’s layout on other monitors",
+        L"在其他显示器上镜像主显示器的布局",
+        L"मुख्य मॉनिटर का लेआउट अन्य मॉनिटरों पर दिखाएँ",
+        L"Reflejar el monitor principal en los demás",
+        L"عكس تخطيط الشاشة الرئيسية على الشاشات الأخرى",
+        L"Reproduire l’écran principal sur les autres écrans",
+        L"প্রধান মনিটরের বিন্যাস অন্য মনিটরে দেখান",
+        L"Espelhar o monitor principal nos outros",
+        L"Cerminkan tata letak monitor utama ke monitor lain",
+        L"مرکزی مانیٹر کی ترتیب دوسرے مانیٹرز پر دکھائیں",
+        L"Layout des Hauptmonitors auf andere spiegeln",
+        L"Повторять основной монитор на остальных",
+        L"メインモニターの配置を他のモニターにも表示",
+        L"주 모니터의 배치를 다른 모니터에도 표시",
+        L"Replica il monitor principale sugli altri",
+        L"Phản chiếu bố cục màn hình chính sang màn hình khác",
+        L"Powielaj układ głównego monitora na innych",
+        L"Indeling van hoofdmonitor spiegelen op andere",
+        L"بازتاب چیدمان نمایشگر اصلی در نمایشگرهای دیگر",
+        L"Повторювати основний монітор на інших"
     }
 };
 

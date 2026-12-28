@@ -359,7 +359,7 @@ int wmain(int argc,wchar_t** argv) {
                     printf("TOO WIDE: %ls, text %d: %d > %d\n",languages[i].code,int(text),size,limit);
                     fits=false;
                 };
-                for(Text text:{Text::StartupOption,Text::IconsOption,Text::HoverOption,Text::SnapOption,Text::ListSizeOption,Text::GridSizeOption})
+                for(Text text:{Text::StartupOption,Text::IconsOption,Text::HoverOption,Text::SnapOption,Text::ListSizeOption,Text::GridSizeOption,Text::MirrorOption})
                     check(window.normal,text,window.u(368));
                 check(window.normal,Text::Description,window.u(392));
                 check(window.normal,Text::OpenSettingsFolder,window.u(224));
@@ -649,6 +649,86 @@ int wmain(int argc,wchar_t** argv) {
             board.retired.clear();
             assert(board.widgets.size()==1 && DeleteFileW(file.c_str()));
             puts("PASS: photos: camera rotation, shape, caption, tilt, persistence, removal");
+        }
+        {
+            // Two invented monitors, the second one smaller and to the left.
+            Board desk;
+            desk.hidden=true;
+            desk.ini=join(folder,L"monitors.ini");
+            // Without this mark, folder names depend on the system's code page.
+            HANDLE saved=CreateFileW(desk.ini.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            assert(saved!=INVALID_HANDLE_VALUE);
+            WORD mark=0xfeff;DWORD done;
+            assert(WriteFile(saved,&mark,sizeof mark,&done,nullptr));CloseHandle(saved);
+            const Monitor one{L"ONE",{0,0,2000,1200},{0,0,2000,1160},true},two{L"TWO",{-1200,100,0,900},{-1200,100,0,860},false};
+            desk.testMonitors={one,two};
+            auto rect=[](const Panel& p) {RECT r{};GetWindowRect(p.h,&r);return r;};
+            auto same=[](const RECT& a,const RECT& b) {return EqualRect(&a,&b)!=FALSE;};
+            auto drag=[&](Panel& p,RECT to) {p.moveOrigin=rect(p);p.moveTo(to);desk.moved(&p);p.save();};
+            assert(desk.create(first) && desk.create(second) && desk.create(L"",false,nullptr,Kind::Note));
+            Panel &a=*desk.widgets[0],&b=*desk.widgets[1],&memo=*desk.widgets[2];
+            const RECT ra{20,20,520,420},rb{536,20,1036,420};
+            drag(a,ra);drag(b,rb);drag(memo,{-1100,200,-800,460});
+            // The real monitor at that position may have another DPI and resize it.
+            const RECT own=rect(memo);
+            assert(a.place.monitor==L"ONE" && memo.place.monitor==L"TWO" && desk.mirrors.empty());
+            // An unplugged monitor's widget comes over, and returns with it.
+            desk.testMonitors={one};desk.monitorsChanged();
+            assert(memo.displaced && rect(memo).left>=0 && same(rect(a),ra));
+            desk.saveLayout();
+            desk.testMonitors={two,one};desk.monitorsChanged();
+            assert(!memo.displaced && same(rect(memo),own));
+            // Also when the program starts without it.
+            desk.testMonitors={one};
+            for(auto& w:desk.widgets) DestroyWindow(w->h);
+            desk.widgets.clear();
+            for(int i=0;i<3;++i) assert(desk.create(L"",true));
+            assert(desk.widgets[2]->displaced && same(rect(*desk.widgets[0]),ra));
+            desk.testMonitors={one,two};desk.monitorsChanged();
+            assert(same(rect(*desk.widgets[2]),own));
+            // Mirroring copies the main monitor and hides the other's own widgets.
+            desk.setMirror(true);desk.saveGeneral();
+            assert(desk.mirrors.size()==2 && desk.widgets[2]->parked && !desk.widgets[0]->parked);
+            Panel &left1=*desk.widgets[0],&copy1=*desk.mirrors[0],&copy2=*desk.mirrors[1];
+            assert(copy1.original==&left1 && copy1.path==first && copy2.path==second);
+            RECT common{},c1=rect(copy1),c2=rect(copy2);
+            assert(!IntersectRect(&common,&c1,&c2) && c1.left>=-1200 && c2.right<=0 && c1.bottom<=860);
+            // Changes go both ways.
+            copy1.execute(List);copy1.execute(ThemeMenu+Acrylic);copy1.execute(SortMenu+BySize);
+            assert(left1.compact && left1.theme==Acrylic && left1.sortKey==BySize && !desk.widgets[1]->compact);
+            left1.execute(Pin);assert(copy1.locks==Panel::LockPlace);left1.execute(Pin);
+            copy1.execute(Open,second,true);assert(left1.path==second && left1.away());
+            left1.execute(GoHome);assert(copy1.path==first && !copy1.away());
+            // Moving a copy moves the original. Neither leaves its monitor.
+            drag(copy1,{-300,600,-300+(c1.right-c1.left),600+(c1.bottom-c1.top)});
+            assert(rect(left1).left>1000 && rect(left1).right<=2000 && rect(left1).right-rect(left1).left==500);
+            assert(std::abs(rect(copy1).right-0)<=2 && std::abs(rect(left1).right-2000)<=2);
+            drag(left1,{-900,300,-400,700});assert(rect(left1).left==0 && desk.mirrors.size()==2);
+            // New notes appear on both, and typing reaches the other one.
+            assert(desk.createNote(copy1.h) && desk.widgets.size()==4 && desk.mirrors.size()==3);
+            Panel& paper=*desk.mirrors.back();
+            assert(paper.noteEdit && !desk.widgets[3]->noteEdit && desk.widgets[3]->place.monitor==L"ONE");
+            for(wchar_t ch:wstring(L"Süt")) SendMessageW(paper.noteEdit,WM_CHAR,ch,0);
+            paper.finishNote();
+            assert(desk.widgets[3]->noteText==L"Süt");
+            paper.execute(NoteColorMenu+2);assert(desk.widgets[3]->noteColor==2);
+            for(auto& p:desk.mirrors) render(*p,nullptr);
+            desk.settings.reset();
+            // Removing a copy removes the widget.
+            desk.remove(&paper);assert(desk.widgets.size()==3 && desk.mirrors.size()==2);
+            desk.retired.clear();
+            desk.testMonitors={one};desk.monitorsChanged();
+            assert(desk.mirrors.empty() && desk.widgets[2]->parked);
+            desk.testMonitors={one,two};desk.monitorsChanged();assert(desk.mirrors.size()==2);
+            desk.mirror=false;desk.loadGeneral();assert(desk.mirror);
+            desk.setMirror(false);
+            assert(desk.mirrors.empty() && !desk.widgets[2]->parked && same(rect(*desk.widgets[2]),own));
+            desk.retired.clear();
+            for(auto& w:desk.widgets) DestroyWindow(w->h);
+            desk.widgets.clear();
+            selectLanguage(L"tr");
+            assert(DeleteFileW(desk.ini.c_str()));
+            puts("PASS: monitors: remembered places, unplugging, mirroring in both directions");
         }
         {
             // Dates and sizes in the list, and every order.

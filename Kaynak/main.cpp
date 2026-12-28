@@ -34,7 +34,7 @@ using std::wstring;
 using std::vector;
 constexpr UINT Updated=WM_APP+1, Tray=WM_APP+2, Icons=WM_APP+3;
 constexpr UINT AddRequest=WM_APP+4, DesktopOrderChanged=WM_APP+5;
-constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4, BandTimer=5, SizeTimer=6;
+constexpr UINT DesktopFallbackTimer=1, HoverTimer=2, LeaveTimer=3, NoteTimer=4, BandTimer=5, SizeTimer=6, MonitorTimer=7;
 constexpr DWORD SizeRetry=10000, SizeAge=120000; // milliseconds
 constexpr UINT OpenFlyoutItem=WM_APP+6, ShowShellMenu=WM_APP+7;
 constexpr UINT TitleEdited=WM_APP+8, PhotoReady=WM_APP+9, FolderSized=WM_APP+10;
@@ -629,8 +629,28 @@ enum class Kind {Folder,Note,Photo};
 class PanelDropTarget;
 struct Panel;
 struct SettingsWindow;
+struct Monitor {
+    wstring id;
+    RECT area{},work{};
+    bool primary=false;
+};
 struct Board {
     vector<std::unique_ptr<Panel>> widgets,retired;
+    // Copies of the main monitor's widgets on the other monitors.
+    vector<std::unique_ptr<Panel>> mirrors;
+    vector<Monitor> testMonitors;
+    bool mirror=false,syncing=false;
+    bool settling=false; // the monitors have changed, but not yet the widgets
+    vector<Monitor> monitors() const;
+    Monitor mainMonitor(const vector<Monitor>& list) const;
+    vector<Panel*> all() const;
+    void dropMirrors(const Panel* original=nullptr);
+    void updateMirrors();
+    void arrangeMirrors();
+    void syncFrom(Panel* changed);
+    void moved(Panel* panel);
+    void monitorsChanged();
+    void setMirror(bool on);
     wstring ini;
     bool temporary=false,hidden=false;
     // General settings, shared by every widget.
@@ -670,6 +690,19 @@ struct Board {
 
 struct Panel {
     HWND h{};
+    // The position relative to a monitor, which may be disconnected.
+    struct Place {wstring monitor;int x=0,y=0,w=0,h=0,dpi=96;};
+    Place place;
+    bool displaced=false; // not at that position for now
+    bool parked=false;    // hidden while the main monitor is mirrored
+    Panel* original=nullptr; // set in copies
+    wstring mirrorOn;
+    void moveTo(const RECT& r);
+    void rememberPlace(const RECT& r);
+    void loadPlace();
+    void restorePlace();
+    void copyFields(const Panel& from);
+    void copyFrom(const Panel& from);
     Theme theme=Mica;
     // A sticky note shows its own text instead of a folder.
     bool note=false;
@@ -1043,8 +1076,8 @@ struct Panel {
         x.align(info.rcWork.left,info.rcWork.right,gap,true);
         y.align(info.rcWork.top,info.rcWork.bottom,gap,true);
         vector<Span> rowNeighbors,columnNeighbors;
-        for(const auto& other:board->widgets) {
-            if(other.get()==this || IsIconic(other->h) || !IsWindowVisible(other->h)) continue;
+        for(const Panel* other:board->all()) {
+            if(other==this || IsIconic(other->h) || !IsWindowVisible(other->h)) continue;
             RECT r{},intersection{};
             if(!GetWindowRect(other->h,&r) || !IntersectRect(&intersection,&r,&info.rcMonitor)) continue;
             x.align(r.left,r.right,gap,false);
@@ -1217,6 +1250,7 @@ struct Panel {
     }
     void save() {
         if(owner || !board || board->ini.empty() || !h) return;
+        if(original) {board->syncFrom(this);return;}
         auto put=[this](const wchar_t* key,const wstring& value) {
             WritePrivateProfileStringW(section.c_str(),key,value.c_str(),board->ini.c_str());
         };
@@ -1224,6 +1258,11 @@ struct Panel {
         RECT r{};
         if(IsIconic(h) && GetWindowPlacement(h,&placement)) r=placement.rcNormalPosition;
         else GetWindowRect(h,&r);
+        if(!displaced && !board->settling) rememberPlace(r);
+        put(L"Monitor",place.monitor);
+        put(L"MonitorX",std::to_wstring(place.x));put(L"MonitorY",std::to_wstring(place.y));
+        put(L"MonitorW",std::to_wstring(place.w));put(L"MonitorH",std::to_wstring(place.h));
+        put(L"MonitorDpi",std::to_wstring(place.dpi));
         put(L"X",std::to_wstring(r.left));put(L"Y",std::to_wstring(r.top));
         put(L"W",std::to_wstring(r.right-r.left));put(L"H",std::to_wstring(r.bottom-r.top));
         put(L"List",std::to_wstring(compact));put(L"Mode",std::to_wstring(mode));
@@ -1244,6 +1283,7 @@ struct Panel {
         noteValue(L"Text",L"\""+escapeLines(noteText)+L"\"");
         // Quotes preserve spaces and are removed when Windows reads the value.
         put(L"Title",L"\""+customTitle+L"\"");
+        board->syncFrom(this);
     }
     void load() {
         if(!board->ini.empty()) {
@@ -2138,6 +2178,13 @@ struct Panel {
             if(board) board->checkDesktop();
             return 0;
         case WM_TIMER:
+            if(wp==MonitorTimer && board) {
+                // Wait until a widget that is being moved has been dropped.
+                for(const Panel* panel:board->all()) if(panel->moving) return 0;
+                KillTimer(h,MonitorTimer);
+                board->monitorsChanged();
+                return 0;
+            }
             if(wp==NoteTimer) {KillTimer(h,NoteTimer);save();return 0;}
             if(wp==DesktopFallbackTimer && board) board->checkDesktop();
             if(rootPanel()->activeMenu) return 0;
@@ -2192,7 +2239,15 @@ struct Panel {
         case WM_SIZE:
             if(wp!=SIZE_MINIMIZED) {width=LOWORD(lp);height=HIWORD(lp);measureNote();setScroll(scroll);}
             return 0;
+        case WM_DISPLAYCHANGE:
+            if(!owner && board && !board->temporary) {
+                board->settling=true;
+                // Several changes can follow each other. Act once, after the last.
+                if(!board->widgets.empty() && board->widgets.front().get()==this) SetTimer(h,MonitorTimer,700,nullptr);
+            }
+            break;
         case WM_DPICHANGED: {
+            if(original) return 0; // copies have their own scale
             dpi=HIWORD(wp);fonts();measureNote();
             RECT r=*(RECT*)lp;
             SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
@@ -2240,7 +2295,7 @@ struct Panel {
                 return TRUE;
             }
             break;
-        case WM_EXITSIZEMOVE:finishMove();save();return 0;
+        case WM_EXITSIZEMOVE:finishMove();if(board) board->moved(this);save();return 0;
         case WM_DWMCOMPOSITIONCHANGED:
             applySurface();paintAgain();return 0;
         case WM_ERASEBKGND:return 1;
@@ -2406,7 +2461,7 @@ struct Panel {
         case Tray:
             if(lp==WM_RBUTTONUP||lp==WM_LBUTTONUP) {
                 POINT pt;GetCursorPos(&pt);
-                if(IsIconic(h)||!IsWindowVisible(h)) ShowWindow(h,SW_SHOWNOACTIVATE);
+                if(!parked && (IsIconic(h)||!IsWindowVisible(h))) ShowWindow(h,SW_SHOWNOACTIVATE);
                 popup(pt);
             }
             return 0;
@@ -2437,6 +2492,7 @@ struct Panel {
     }
 };
 
+#include "monitors.h"
 #include "settings.h"
 #include "dragdrop.h"
 
@@ -2450,12 +2506,18 @@ bool Board::allPinned() const {
 
 bool Board::createNote(HWND source) {
     if(!create(L"",false,source,Kind::Note)) return false;
+    Panel* added=widgets.back().get();
+    wstring on;
+    for(auto& p:mirrors) if(p->h==source) on=p->mirrorOn;
     saveLayout();
-    widgets.back()->editNote();
+    // Write on the monitor where the note was asked for.
+    for(auto& p:mirrors) if(p->original==added && p->mirrorOn==on) added=p.get();
+    added->editNote();
     return true;
 }
 
 bool Board::create(const wstring& folder,bool restore,HWND source,Kind kind) {
+    for(auto& p:mirrors) if(p->h==source) source=p->original->h;
     auto widget=std::make_unique<Panel>();
     Panel& p=*widget;
     p.board=this;
@@ -2481,6 +2543,10 @@ bool Board::create(const wstring& folder,bool restore,HWND source,Kind kind) {
     MONITORINFO info{sizeof info};
     if(GetMonitorInfoW(monitor,&info)) work=info.rcWork;
     else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    if(mirror && !temporary && !widgets.empty()) {
+        const auto list=monitors();
+        if(!list.empty()) work=mainMonitor(list).work;
+    }
     int gap=p.u(WidgetGap);
     int w=p.u(p.photo?PhotoSize:p.note?NoteSize:464),ht=p.u(p.photo?PhotoSize:p.note?NoteSize:373);
     int x=work.right-w-gap,y=work.top+gap;
@@ -2529,6 +2595,13 @@ bool Board::create(const wstring& folder,bool restore,HWND source,Kind kind) {
     x=std::clamp(x,int(work.left),int(work.right)-w);y=std::clamp(y,int(work.top),int(work.bottom)-ht);
     if(!CreateWindowExW(WS_EX_TOOLWINDOW,ClassName,AppName,WS_POPUP|WS_THICKFRAME,
         x,y,w,ht,nullptr,nullptr,GetModuleHandleW(nullptr),&p)) return false;
+    if(restore && !ini.empty()) p.loadPlace();
+    if(!p.place.monitor.empty()) p.restorePlace();
+    else {
+        RECT r{};
+        GetWindowRect(p.h,&r);
+        p.rememberPlace(r);
+    }
     widgets.push_back(std::move(widget));
     p.position();
     if(!hidden) ShowWindow(p.h,SW_SHOWNOACTIVATE);
@@ -2542,18 +2615,22 @@ void Board::saveLayout() {
         widgets[i]->save();
     }
     WritePrivateProfileStringW(L"Board",L"Count",std::to_wstring(widgets.size()).c_str(),ini.c_str());
+    updateMirrors();
 }
 
 void Board::remove(Panel* panel) {
+    if(panel->original) panel=panel->original;
     if(widgets.size()<=1) return;
     auto it=std::find_if(widgets.begin(),widgets.end(),[&](const auto& p){return p.get()==panel;});
     if(it==widgets.end()) return;
     bool primary=it==widgets.begin();
+    dropMirrors(panel);
     DestroyWindow(panel->h);
     // Keep the window procedure's object alive until its message returns.
     retired.push_back(std::move(*it));
     widgets.erase(it);
     if(primary) attachPrimary();
+    if(primary && settling) SetTimer(widgets.front()->h,MonitorTimer,700,nullptr);
     saveLayout();
     if(!ini.empty()) WritePrivateProfileStringW(sectionName(widgets.size()).c_str(),nullptr,nullptr,ini.c_str());
 }
@@ -2567,8 +2644,9 @@ void Board::attachPrimary() {
 
 void Board::checkDesktop() {
     if(hidden) return;
-    for(auto& widget:widgets) {
-        if(widget->mode==Desktop && (IsIconic(widget->h) || !IsWindowVisible(widget->h)))
+    const auto shown=all();
+    for(Panel* widget:shown) {
+        if(widget->mode==Desktop && !widget->parked && (IsIconic(widget->h) || !IsWindowVisible(widget->h)))
             ShowWindow(widget->h,SW_SHOWNOACTIVATE);
     }
     HWND list=desktopIcons();
@@ -2578,8 +2656,8 @@ void Board::checkDesktop() {
     // covered, in their existing order, and move the whole group in one frame.
     vector<Panel*> covered;
     for(HWND below=GetWindow(desktop,GW_HWNDNEXT);below;below=GetWindow(below,GW_HWNDNEXT)) {
-        for(auto& widget:widgets) {
-            if(widget->h==below && widget->mode==Desktop) covered.push_back(widget.get());
+        for(Panel* widget:shown) {
+            if(widget->h==below && widget->mode==Desktop) covered.push_back(widget);
         }
     }
     if(covered.empty()) return;
@@ -2661,6 +2739,7 @@ int Board::run(HINSTANCE instance,int show,int argc,LPWSTR* argv) {
         if(single) CloseHandle(single);
         return 2;
     }
+    if(!temporary) updateMirrors();
     if(!hidden) {
         orderHook=SetWinEventHook(EVENT_OBJECT_REORDER,EVENT_OBJECT_REORDER,nullptr,onReorder,
                                   0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
@@ -2681,6 +2760,8 @@ int Board::run(HINSTANCE instance,int show,int argc,LPWSTR* argv) {
     saveLayout();
     settings.reset();
     if(guardStop) {CloseHandle(guardStop);guardStop=nullptr;}
+    dropMirrors();
+    retired.clear();
     for(auto& widget:widgets) DestroyWindow(widget->h);
     widgets.clear();
     if(single) CloseHandle(single);

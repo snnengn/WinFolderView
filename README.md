@@ -56,6 +56,7 @@ Tilted prints with a white border, a strip of tape and a handwritten-style capti
 - Adjustable transparency and background blur for folders and notes
 - Your own title for every widget
 - Alignment while moving, and separate locks for position, size and editing
+- A separate layout on every monitor, or the main monitor's layout mirrored on the others
 - Widgets that stay on the desktop, behave like normal windows or stay on top
 
 ### Languages
@@ -94,6 +95,7 @@ Arabic, Bengali, Chinese (Simplified), Dutch, English, French, German, Hindi, In
 - **Photos are not copied.** If you move the file, choose it again.
 - **Folder sizes can lag behind.** Changes deep inside a folder may not show at once. Sizes of network folders are not calculated.
 - **Hidden and system files** are not shown.
+- **Several monitors.** Drag widgets to any monitor. If you unplug it, its widgets move to the main monitor and return when it is back. To show the same widgets everywhere, turn on mirroring in Settings. Changes to a copy also change the original, and the other monitors' own widgets stay hidden until you turn mirroring off.
 - **Hover lists** open files and folders, but do not support multiple selection.
 - **Your data stays on your computer.** Settings and notes are stored in `%LOCALAPPDATA%\WinFolderView\panel.ini`.
 
